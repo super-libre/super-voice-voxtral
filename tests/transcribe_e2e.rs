@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Gated real-model E2E (GPU). Provision `models/voxtral-mini-3b-2507` under
+//! Gated real-model E2E (GPU). Provision `models/<model>` under
 //! SUPER_VOICE_BACKEND_DIR, then run with a GPU build:
 //!   SUPER_VOICE_TEST_VOXTRAL=1 SUPER_VOICE_BACKEND_DIR=<dir> \
 //!   SUPER_VOICE_TEST_AUDIO=<wav> cargo test --release --no-default-features --features cuda \
 //!     --test transcribe_e2e -- --nocapture
+//! `SUPER_VOICE_TEST_MODEL` names the model, `voxtral-mini-3b-2507` by default.
 
 #![allow(clippy::doc_markdown)] // env var names in shell-command doc comment
 
@@ -33,18 +34,20 @@ async fn transcribe_real_model() {
     if std::env::var("SUPER_VOICE_TEST_VOXTRAL").is_err() {
         return; // self-skip unless explicitly enabled
     }
+    let model =
+        std::env::var("SUPER_VOICE_TEST_MODEL").unwrap_or_else(|_| "voxtral-mini-3b-2507".into());
     let backend_dir = PathBuf::from(
         std::env::var("SUPER_VOICE_BACKEND_DIR")
-            .expect("SUPER_VOICE_BACKEND_DIR (must contain models/voxtral-mini-3b-2507)"),
+            .expect("SUPER_VOICE_BACKEND_DIR (must contain models/<model>)"),
     );
     assert!(
-        backend_dir.join("models/voxtral-mini-3b-2507").exists(),
-        "provision models/voxtral-mini-3b-2507 under SUPER_VOICE_BACKEND_DIR first"
+        backend_dir.join("models").join(&model).exists(),
+        "provision models/{model} under SUPER_VOICE_BACKEND_DIR first"
     );
     let audio_path = std::env::var("SUPER_VOICE_TEST_AUDIO").expect("SUPER_VOICE_TEST_AUDIO");
 
     let backend = Backend::spawn(&backend_dir).await;
-    assert_eq!(backend.load("voxtral-mini-3b-2507", "").await, 202);
+    assert_eq!(backend.load(&model, "").await, 202);
     backend
         .wait_for_state(&["ready"], Duration::from_mins(10))
         .await;

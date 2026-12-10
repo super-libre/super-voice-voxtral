@@ -193,12 +193,21 @@ pub struct Projector {
 
 impl Projector {
     pub fn init(cfg: &VoxtralConfig, device: &Device) -> Self {
-        let fold = cfg.audio_config.intermediate_size;
-        let hidden = cfg.text_config.hidden_size;
+        Self::new(
+            cfg.audio_config.intermediate_size,
+            cfg.text_config.hidden_size,
+            cfg.projector_hidden_act,
+            device,
+        )
+    }
+
+    /// A projector from `fold` values, the encoder frames of one token side
+    /// by side, to `hidden`-wide decoder embeddings.
+    pub fn new(fold: usize, hidden: usize, act: Activation, device: &Device) -> Self {
         Self {
             linear_1: linear_config(fold, hidden).with_bias(false).init(device),
             linear_2: linear_config(hidden, hidden).with_bias(false).init(device),
-            act: cfg.projector_hidden_act,
+            act,
             fold,
         }
     }

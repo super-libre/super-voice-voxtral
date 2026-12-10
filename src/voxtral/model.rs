@@ -47,6 +47,11 @@ impl Taps {
         }
     }
 
+    /// Whether anything is recorded, for a tap that costs work to prepare.
+    pub fn is_on(&self) -> bool {
+        self.records.is_some()
+    }
+
     pub fn record<const D: usize>(&mut self, name: &str, tensor: &Tensor<D>) {
         self.record_with(|| name.to_string(), tensor);
     }
@@ -75,20 +80,22 @@ impl Taps {
 }
 
 #[derive(Module, Debug)]
-struct TextBackbone {
-    embed_tokens: Embedding,
-    transformer: Transformer,
+pub(crate) struct TextBackbone {
+    pub embed_tokens: Embedding,
+    pub transformer: Transformer,
 }
 
+/// The text decoder with its token embeddings and its output head. Voxtral
+/// Realtime's is the same module.
 #[derive(Module, Debug)]
-struct LanguageModel {
-    model: TextBackbone,
+pub(crate) struct LanguageModel {
+    pub model: TextBackbone,
     /// `None` when the head reuses the token embeddings.
     lm_head: Option<Linear>,
 }
 
 impl LanguageModel {
-    fn init(cfg: &TextConfig, device: &Device) -> Self {
+    pub(crate) fn init(cfg: &TextConfig, device: &Device) -> Self {
         Self {
             model: TextBackbone {
                 embed_tokens: EmbeddingConfig::new(cfg.vocab_size, cfg.hidden_size).init(device),
@@ -102,7 +109,7 @@ impl LanguageModel {
         }
     }
 
-    fn embed(&self, ids: &[u32], device: &Device) -> Tensor<3> {
+    pub(crate) fn embed(&self, ids: &[u32], device: &Device) -> Tensor<3> {
         let ids: Vec<i64> = ids.iter().copied().map(i64::from).collect();
         let len = ids.len();
         let ids = Tensor::<2, Int>::from_data(TensorData::new(ids, [1, len]), device);
@@ -110,7 +117,7 @@ impl LanguageModel {
     }
 
     /// The logits of `hidden` `(1, 1, hidden)`, in f32: `(vocab)`.
-    fn logits(&self, hidden: Tensor<3>) -> Tensor<1> {
+    pub(crate) fn logits(&self, hidden: Tensor<3>) -> Tensor<1> {
         let logits = match &self.lm_head {
             Some(head) => head.forward(hidden),
             None => hidden.matmul(
@@ -139,7 +146,7 @@ struct Model {
 
 /// Maps the checkpoint's names onto the modules': the decoder layers and the
 /// final norm live one level down, in [`Transformer`].
-fn remapper() -> Result<KeyRemapper, String> {
+pub(crate) fn remapper() -> Result<KeyRemapper, String> {
     KeyRemapper::from_patterns(vec![(
         r"^language_model\.model\.(layers|norm)\.".to_string(),
         "language_model.model.transformer.$1.".to_string(),
@@ -149,8 +156,8 @@ fn remapper() -> Result<KeyRemapper, String> {
 
 /// Replaces every float parameter with zeros of its shape in `dtype`, made the
 /// way the store makes a loaded one, and without initializing it first.
-struct Zeros {
-    dtype: DType,
+pub(crate) struct Zeros {
+    pub dtype: DType,
 }
 
 impl ModuleMapper for Zeros {
@@ -165,6 +172,36 @@ impl ModuleMapper for Zeros {
         let id = param.id;
         param.transform_for_load(Tensor::from_data(data, (&device, self.dtype)), id)
     }
+}
+
+/// Fills `model`, freshly initialized, from the checkpoint's shards, casting
+/// every weight to `dtype`. `read` counts the checkpoint's bytes as they are
+/// read.
+pub(crate) fn load_shards<M: Module>(
+    mut model: M,
+    shards: &[PathBuf],
+    dtype: DType,
+    read: &Arc<AtomicU64>,
+) -> Result<M, String> {
+    let mut results = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let mut store = SafetensorsStore::from_file(shard)
+            .with_from_adapter(
+                ReadCounter(Arc::clone(read))
+                    .chain(CheckpointAdapter)
+                    .chain(HalfCast { target: dtype })
+                    .chain(FloatCastAdapter::to(dtype)),
+            )
+            .remap(remapper()?)
+            .allow_partial(true);
+        results.push(
+            model
+                .load_from(&mut store)
+                .map_err(|err| format!("loading {}: {err}", shard.display()))?,
+        );
+    }
+    check_shards(&results)?;
+    Ok(model)
 }
 
 /// A loaded Voxtral checkpoint.
@@ -233,26 +270,7 @@ impl Voxtral {
     ) -> Result<Model, String> {
         // Parameters are initialized lazily, so nothing is allocated for the
         // random weights the checkpoint then replaces.
-        let mut model = Self::init(config, device);
-        let mut results = Vec::with_capacity(shards.len());
-        for shard in shards {
-            let mut store = SafetensorsStore::from_file(shard)
-                .with_from_adapter(
-                    ReadCounter(Arc::clone(read))
-                        .chain(CheckpointAdapter)
-                        .chain(HalfCast { target: dtype })
-                        .chain(FloatCastAdapter::to(dtype)),
-                )
-                .remap(remapper()?)
-                .allow_partial(true);
-            results.push(
-                model
-                    .load_from(&mut store)
-                    .map_err(|err| format!("loading {}: {err}", shard.display()))?,
-            );
-        }
-        check_shards(&results)?;
-        Ok(model)
+        load_shards(Self::init(config, device), shards, dtype, read)
     }
 
     /// Hand the device memory nothing holds any more back to the driver.

@@ -103,7 +103,7 @@ impl Measure {
 /// Entries in CubeCL's kernel cache: compiled kernels and tuning results,
 /// both of which a first load writes as it goes. The throughput probes are
 /// left out; they are written once, before any kernel.
-fn cache_entries() -> u64 {
+pub(crate) fn cache_entries() -> u64 {
     burn::cubecl::environment::namespaces()
         .iter()
         .filter(|n| !n.namespace.starts_with("throughput/"))

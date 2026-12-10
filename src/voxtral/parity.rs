@@ -46,16 +46,16 @@ use crate::voxtral::model::{Taps, Voxtral};
 
 /// How far one tensor is from another.
 #[derive(Debug, Clone, Copy)]
-struct Diff {
-    max_abs: f64,
+pub(crate) struct Diff {
+    pub max_abs: f64,
     /// `‖ours − theirs‖ / ‖theirs‖`.
-    rel_l2: f64,
-    cosine: f64,
+    pub rel_l2: f64,
+    pub cosine: f64,
     /// `max |theirs|`, for reading `max_abs` against.
-    scale: f64,
+    pub scale: f64,
 }
 
-fn diff(ours: &[f32], theirs: &[f32]) -> Diff {
+pub(crate) fn diff(ours: &[f32], theirs: &[f32]) -> Diff {
     assert_eq!(ours.len(), theirs.len());
     let (mut max_abs, mut sq_err, mut sq_ref, mut sq_ours, mut dot, mut scale) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
@@ -76,7 +76,7 @@ fn diff(ours: &[f32], theirs: &[f32]) -> Diff {
     }
 }
 
-fn f32s(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
+pub(crate) fn f32s(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
     let view = st.tensor(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(view.dtype(), Dtype::F32, "{name} is not f32");
     let values = view
@@ -89,7 +89,7 @@ fn f32s(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
     (view.shape().to_vec(), values)
 }
 
-fn u32s(st: &SafeTensors<'_>, name: &str) -> Vec<u32> {
+pub(crate) fn u32s(st: &SafeTensors<'_>, name: &str) -> Vec<u32> {
     let view = st.tensor(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(view.dtype(), Dtype::U32, "{name} is not u32");
     view.data()

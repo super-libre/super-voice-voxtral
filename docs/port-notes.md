@@ -207,3 +207,47 @@ From Burn `1e9de733` (`qwen3-tts`) and CubeCL `46f7861b`
   extractor (see `voxtral::audio`).
 - The candle port read `tie_word_embeddings` out of the `attention_bias` key;
   this port reads each from its own.
+
+## Voxtral Mini 4B Realtime
+
+Measured 2026-12-10 on the RTX 3090, CUDA, f16, with other processes sharing
+the card.
+
+### Parity
+
+`just parity-realtime` against `transformers` 5.15.1 in f32 on the CPU, over
+`tests/data/jfk.wav`:
+
+| | worst rel L2 |
+|---|---|
+| spectrogram | 4.6e-6 (max \|Δ\| 1.3e-4) |
+| audio tower layers | 3.7e-3 |
+| projected audio | 1.1e-3 |
+| decoder layers over the prompt | 2.7e-3 |
+| logits, 148 steps | 1.0e-2 |
+
+The greedy tokens agree at all 148 steps, and the transcript is the
+reference's word for word.
+
+### Load and transcription
+
+| | |
+|---|---|
+| prepare from an empty kernel cache | 153 s, peak 4.7 GiB |
+| load after it | 27 s, peak 9.7 GiB |
+| kernel-cache entries a prepare writes | 1266, and 6 more at the load after it |
+| idle after a load | 8.9 GiB |
+| 11 s clip | 3.3–3.6 s |
+| 33 s clip | 9.2–9.8 s |
+
+- **Why it is slower than Voxtral Mini.** It writes a token for every 80 ms
+  of audio, plus the 39 of the prompt's padding and 17 more of right padding:
+  148 decoding steps for the 11 s clip, where Voxtral Mini writes 27. Each step
+  costs about the same as one of Voxtral Mini's.
+- **Reading each token.** Feeding each step's argmax back on the device and
+  reading the tokens once at the end measured slower, 5.8 s against 3.5 s for
+  the 11 s clip, so each token is read as it is made.
+- **A prepare that ran out of memory.** With other processes holding most of
+  the card, a prepare logged out-of-memory warnings and still reported
+  `prepared`, and the load after it failed its warm-up with the device out of
+  memory. The same run on a quieter card went through.

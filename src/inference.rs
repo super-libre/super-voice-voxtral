@@ -18,6 +18,8 @@ use crate::progress::{Measure, Phase, Report, Step, Tracker};
 use crate::voxtral::audio::{self, CHUNK_SAMPLES, SAMPLE_RATE};
 use crate::voxtral::config::VoxtralConfig;
 use crate::voxtral::model::{Taps, Voxtral};
+use crate::voxtral::realtime::config::{RealtimeConfig, Streaming};
+use crate::voxtral::realtime::{self, VoxtralRealtime};
 
 /// Longest transcript, in tokens. It also sizes the key/value caches, see
 /// [`Voxtral::generate`].
@@ -58,12 +60,12 @@ const BUILT_FOR: &str = if cfg!(feature = "cuda") {
     "metal"
 };
 
-/// The entries a first load's warm-up writes to the kernel cache, which is
-/// what its progress is measured against: tuning results and compiled
-/// kernels, each with a record beside it, counted from an empty cache for
-/// each accelerator (see `docs/port-notes.md`); Metal uses Vulkan's count.
-/// Only the pace of the bar rides on it: past the estimate it slows down short
-/// of the end rather than stopping, see `progress::estimate`.
+/// The entries a first load's warm-up of Voxtral writes to the kernel cache,
+/// which is what its progress is measured against: tuning results and
+/// compiled kernels, each with a record beside it, counted from an empty
+/// cache for each accelerator (see `docs/port-notes.md`); Metal uses Vulkan's
+/// count. Only the pace of the bar rides on it: past the estimate it slows
+/// down short of the end rather than stopping, see `progress::estimate`.
 const WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
     1166
 } else if cfg!(feature = "rocm") {
@@ -71,6 +73,22 @@ const WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
 } else {
     553
 };
+
+/// [`WARM_UP_CACHE_ENTRIES`] for Voxtral Realtime. Only CUDA's is measured;
+/// the others are Voxtral's counts scaled by the ratio CUDA's bear.
+const REALTIME_WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
+    1272
+} else if cfg!(feature = "rocm") {
+    383
+} else {
+    603
+};
+
+/// The clips Voxtral Realtime's warm-up transcribes, in seconds of silence:
+/// one, two and three blocks of the encoder's attention, which is every shape
+/// a clip up to 30 seconds runs at. Longer clips compile and tune their own
+/// the first time.
+const REALTIME_WARM_UP_SECONDS: [usize; 3] = [11, 26, 30];
 
 /// Encoder and decoder layers the kernel build keeps, see
 /// [`VoxtralEngine::build_kernels`]: two, so that what runs between one layer
@@ -165,9 +183,102 @@ pub fn configure_cubecl(cache_dir: Option<&Path>) {
     }
 }
 
+/// The `config.json` of either model this backend runs.
+#[derive(Debug, Clone)]
+enum Checkpoint {
+    Voxtral(VoxtralConfig),
+    Realtime(RealtimeConfig),
+}
+
+impl Checkpoint {
+    /// Read the `config.json` at `path`, whichever model's it is.
+    fn read(path: &Path) -> Result<Self> {
+        let json = std::fs::read_to_string(path)?;
+        let config = if RealtimeConfig::is_realtime(&json) {
+            RealtimeConfig::from_json(&json).map(Self::Realtime)
+        } else {
+            VoxtralConfig::from_json(&json).map(Self::Voxtral)
+        };
+        config.with_context(|| format!("parsing {}", path.display()))
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Voxtral(_) => "Voxtral",
+            Self::Realtime(_) => "Voxtral Realtime",
+        }
+    }
+
+    /// The same model with at most `layers` encoder and decoder layers.
+    fn truncated(mut self, layers: usize) -> Self {
+        match &mut self {
+            Self::Voxtral(c) => {
+                c.audio_config.num_hidden_layers = c.audio_config.num_hidden_layers.min(layers);
+                c.text_config.num_hidden_layers = c.text_config.num_hidden_layers.min(layers);
+            }
+            Self::Realtime(c) => {
+                c.audio_config.num_hidden_layers = c.audio_config.num_hidden_layers.min(layers);
+                c.text_config.num_hidden_layers = c.text_config.num_hidden_layers.min(layers);
+            }
+        }
+        self
+    }
+
+    /// The kernel-cache entries a first warm-up writes, see
+    /// [`WARM_UP_CACHE_ENTRIES`].
+    fn warm_up_entries(&self) -> u64 {
+        match self {
+            Self::Voxtral(_) => WARM_UP_CACHE_ENTRIES,
+            Self::Realtime(_) => REALTIME_WARM_UP_CACHE_ENTRIES,
+        }
+    }
+}
+
+/// The model an engine runs.
+enum Model {
+    Voxtral(Voxtral),
+    Realtime {
+        model: VoxtralRealtime,
+        streaming: Streaming,
+        /// `<s>` and a `[STREAMING_PAD]` over each token of the left padding
+        /// and the delay.
+        prompt: Vec<u32>,
+    },
+}
+
+impl Model {
+    /// `checkpoint`'s model with every weight zero, see [`Voxtral::zeroed`].
+    fn zeroed(
+        checkpoint: &Checkpoint,
+        tokenizer: &Tekkenizer,
+        tekken_json: &str,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        Ok(match checkpoint {
+            Checkpoint::Voxtral(config) => Self::Voxtral(Voxtral::zeroed(config, dtype, device)),
+            Checkpoint::Realtime(config) => {
+                let streaming = realtime_streaming(config, tekken_json)?;
+                Self::Realtime {
+                    model: VoxtralRealtime::zeroed(config, dtype, device),
+                    prompt: realtime_prompt(tokenizer, &streaming)?,
+                    streaming,
+                }
+            }
+        })
+    }
+
+    fn release_scratch(&self) {
+        match self {
+            Self::Voxtral(model) => model.release_scratch(),
+            Self::Realtime { model, .. } => model.release_scratch(),
+        }
+    }
+}
+
 /// A loaded Voxtral model ready to transcribe 16 kHz mono audio.
 pub struct VoxtralEngine {
-    model: Voxtral,
+    model: Model,
     tokenizer: Tekkenizer,
     mel_filters: Vec<f32>,
     device_name: &'static str,
@@ -183,15 +294,18 @@ impl VoxtralEngine {
         report: &(dyn Fn(Report) + Sync),
     ) -> Result<Self> {
         let files = resolve_files(model_dir)?;
-        let config = VoxtralConfig::from_json(&std::fs::read_to_string(&files.config)?)
-            .with_context(|| format!("parsing {}", files.config.display()))?;
+        let config = Checkpoint::read(&files.config)?;
         let marker = warm_marker_for(model_dir);
         let phase = if marker.as_ref().is_some_and(|m| m.exists()) {
             Phase::Loading
         } else {
             Phase::InitialSetup
         };
-        info!("loading Voxtral from {} ({phase:?})", model_dir.display());
+        info!(
+            "loading {} from {} ({phase:?})",
+            config.name(),
+            model_dir.display()
+        );
         let tracker = Tracker::new(phase, report);
         let engine = std::thread::scope(|scope| {
             scope.spawn(|| tracker.run());
@@ -220,18 +334,15 @@ impl VoxtralEngine {
         device: Option<&str>,
         report: &(dyn Fn(Report) + Sync),
     ) -> Result<()> {
-        let config_path = model_dir.join("config.json");
-        let mut config = VoxtralConfig::from_json(&std::fs::read_to_string(&config_path)?)
-            .with_context(|| format!("parsing {}", config_path.display()))?;
-        config.audio_config.num_hidden_layers =
-            config.audio_config.num_hidden_layers.min(BUILD_LAYERS);
-        config.text_config.num_hidden_layers =
-            config.text_config.num_hidden_layers.min(BUILD_LAYERS);
-        let tokenizer = Tekkenizer::from_file(model_dir.join("tekken.json")).map_err(Error::msg)?;
+        let config = Checkpoint::read(&model_dir.join("config.json"))?.truncated(BUILD_LAYERS);
+        let tekken_path = model_dir.join("tekken.json");
+        let tokenizer = Tekkenizer::from_file(&tekken_path).map_err(Error::msg)?;
+        let tekken_json = std::fs::read_to_string(&tekken_path)?;
         let (device, device_name) = select_device(device);
         let dtype = model_dtype(&device);
         info!(
-            "building Voxtral's kernels from {} on {device_name}, in {dtype:?}",
+            "building {}'s kernels from {} on {device_name}, in {dtype:?}",
+            config.name(),
             model_dir.display()
         );
         let tracker = Tracker::new(Phase::InitialSetup, report);
@@ -240,10 +351,10 @@ impl VoxtralEngine {
             let _finish = Finish(&tracker);
             tracker.enter(
                 Step::BuildingKernels,
-                Measure::cache_entries(WARM_UP_CACHE_ENTRIES),
+                Measure::cache_entries(config.warm_up_entries()),
             );
             let mut engine = Self {
-                model: Voxtral::zeroed(&config, dtype, &device),
+                model: Model::zeroed(&config, &tokenizer, &tekken_json, dtype, &device)?,
                 tokenizer,
                 mel_filters: audio::mel_filters(),
                 device_name,
@@ -268,7 +379,7 @@ impl VoxtralEngine {
     /// [`Self::load`] under its tracker.
     fn load_tracked(
         files: &ModelFiles,
-        config: &VoxtralConfig,
+        config: &Checkpoint,
         device: Option<&str>,
         phase: Phase,
         tracker: &Tracker<'_>,
@@ -288,10 +399,24 @@ impl VoxtralEngine {
                 total,
             },
         );
-        let model =
-            Voxtral::load(config, &files.weights, dtype, &device, &read).map_err(Error::msg)?;
         let tokenizer = Tekkenizer::from_file(&files.tokenizer).map_err(Error::msg)?;
-        info!("Voxtral mapped in {:.1?}", started.elapsed());
+        let model = match config {
+            Checkpoint::Voxtral(config) => Model::Voxtral(
+                Voxtral::load(config, &files.weights, dtype, &device, &read).map_err(Error::msg)?,
+            ),
+            Checkpoint::Realtime(config) => {
+                let streaming =
+                    realtime_streaming(config, &std::fs::read_to_string(&files.tokenizer)?)
+                        .with_context(|| format!("parsing {}", files.tokenizer.display()))?;
+                Model::Realtime {
+                    model: VoxtralRealtime::load(config, &files.weights, dtype, &device, &read)
+                        .map_err(Error::msg)?,
+                    prompt: realtime_prompt(&tokenizer, &streaming)?,
+                    streaming,
+                }
+            }
+        };
+        info!("{} mapped in {:.1?}", config.name(), started.elapsed());
         let mut engine = Self {
             model,
             tokenizer,
@@ -302,7 +427,7 @@ impl VoxtralEngine {
             Phase::InitialSetup => Step::BuildingKernels,
             Phase::Loading => Step::WarmingUp,
         };
-        tracker.enter(step, Measure::cache_entries(WARM_UP_CACHE_ENTRIES));
+        tracker.enter(step, Measure::cache_entries(config.warm_up_entries()));
         engine.warm_up()?;
         Ok(engine)
     }
@@ -328,18 +453,34 @@ impl VoxtralEngine {
     /// transcribes.
     fn warm_up(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let silence = vec![0.0; CHUNK_SAMPLES];
-        // Forced, since the model is right to answer silence with its
-        // end-of-sequence token and a run that stops at the prefill warms no
-        // decoding step.
-        let result = self.decode(&silence, "en", Some(&WARM_UP_TOKENS));
+        let entries = crate::progress::cache_entries();
+        let clips: Vec<usize> = match &self.model {
+            Model::Voxtral(_) => vec![CHUNK_SAMPLES],
+            Model::Realtime { .. } => REALTIME_WARM_UP_SECONDS
+                .iter()
+                .map(|s| s * SAMPLE_RATE as usize)
+                .collect(),
+        };
+        let mut result = Ok(Vec::new());
+        for samples in clips {
+            // Forced, since the model is right to answer silence with its
+            // end-of-sequence token and a run that stops at the prefill
+            // warms no decoding step.
+            result = self.decode(&vec![0.0; samples], "en", Some(&WARM_UP_TOKENS));
+            if result.is_err() {
+                break;
+            }
+        }
         self.model.release_scratch();
         let tokens = result
             .with_context(|| format!("the warm-up failed after {:.1?}", started.elapsed()))?;
+        // The entries written are what `WARM_UP_CACHE_ENTRIES` estimates
+        // when the cache started empty.
         info!(
-            "warmed up in {:.1?} ({} tokens)",
+            "warmed up in {:.1?} ({} tokens, {} new kernel-cache entries)",
             started.elapsed(),
-            tokens.len()
+            tokens.len(),
+            crate::progress::cache_entries().saturating_sub(entries)
         );
         Ok(())
     }
@@ -357,7 +498,8 @@ impl VoxtralEngine {
         // Voxtral conditions on a `lang:<code>` prompt token and has no
         // auto-detect mode, so the reserved `auto` (and an omitted language)
         // fall back to the model's primary (English). The daemon only sends
-        // codes the model supports.
+        // codes the model supports. Voxtral Realtime takes no language and
+        // writes in the one it hears.
         let lang_code = match language {
             Some("auto") | None => "en",
             Some(code) => code,
@@ -395,19 +537,40 @@ impl VoxtralEngine {
         lang_code: &str,
         forced: Option<&[u32]>,
     ) -> Result<Vec<u32>> {
-        let padded = audio::pad_to_chunk(audio_data, CHUNK_SAMPLES);
-        let features = audio::extract_features(&padded, &self.mel_filters);
-        let config = self.model.config();
-        let input_ids = prompt(
-            &self.tokenizer,
-            features.chunks * config.audio_tokens_per_chunk(),
-            config.audio_token_id,
-            lang_code,
-        )?;
-        let audio = self.model.encode_audio(&features, &mut Taps::off());
-        self.model
-            .generate(&input_ids, audio, MAX_NEW_TOKENS, forced, &mut Taps::off())
-            .map_err(|e| anyhow::anyhow!("Failed to generate tokens: {e}"))
+        match &self.model {
+            Model::Voxtral(model) => {
+                let padded = audio::pad_to_chunk(audio_data, CHUNK_SAMPLES);
+                let features = audio::extract_features(&padded, &self.mel_filters);
+                let config = model.config();
+                let input_ids = prompt(
+                    &self.tokenizer,
+                    features.chunks * config.audio_tokens_per_chunk(),
+                    config.audio_token_id,
+                    lang_code,
+                )?;
+                let audio = model.encode_audio(&features, &mut Taps::off());
+                model.generate(&input_ids, audio, MAX_NEW_TOKENS, forced, &mut Taps::off())
+            }
+            Model::Realtime {
+                model,
+                streaming,
+                prompt,
+            } => {
+                let padded = realtime::audio::pad(audio_data, streaming);
+                let mel = realtime::audio::log_mel_spectrogram(&padded, &self.mel_filters);
+                let audio = model
+                    .encode_audio(&mel, &mut Taps::off())
+                    .map_err(|e| anyhow::anyhow!("Failed to encode the audio: {e}"))?;
+                model.generate(
+                    prompt,
+                    &audio,
+                    streaming.delay_tokens,
+                    forced,
+                    &mut Taps::off(),
+                )
+            }
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to generate tokens: {e}"))
     }
 }
 
@@ -493,6 +656,36 @@ fn prompt(
     tokens.push(INST_CLOSE);
     tokens.extend(lang);
     tokens.push(TRANSCRIBE);
+    Ok(tokens)
+}
+
+/// The streaming settings of a Voxtral Realtime `tekken.json`, which must
+/// agree with its `config.json` on the delay: the prompt is laid out by the
+/// one, the decoder conditioned by the other.
+fn realtime_streaming(config: &RealtimeConfig, tekken_json: &str) -> Result<Streaming> {
+    let streaming = Streaming::from_tekken_json(tekken_json)?;
+    anyhow::ensure!(
+        streaming.delay_tokens == config.default_num_delay_tokens,
+        "the tokenizer's delay of {} tokens is not the config's {}",
+        streaming.delay_tokens,
+        config.default_num_delay_tokens
+    );
+    Ok(streaming)
+}
+
+/// Voxtral Realtime's prompt for an offline transcription: `<s>`, then a
+/// `[STREAMING_PAD]` over each token of the left padding and of the delay,
+/// mistral-common's `encode_streaming_tokens`.
+pub(crate) fn realtime_prompt(tokenizer: &Tekkenizer, streaming: &Streaming) -> Result<Vec<u32>> {
+    let bos = tokenizer.bos_id().map_err(Error::msg)?;
+    let pad = tokenizer
+        .get_control_token("[STREAMING_PAD]")
+        .map_err(Error::msg)?;
+    let mut tokens = vec![bos];
+    tokens.extend(std::iter::repeat_n(
+        pad,
+        streaming.left_pad_tokens + streaming.delay_tokens,
+    ));
     Ok(tokens)
 }
 

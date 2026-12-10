@@ -40,7 +40,11 @@ use progress::Report;
 
 /// The models `backend.toml` declares, the only names a load or a prepare
 /// accepts.
-const MODELS: [&str; 2] = ["voxtral-mini-3b-2507", "voxtral-small-24b-2507"];
+const MODELS: [&str; 3] = [
+    "voxtral-mini-3b-2507",
+    "voxtral-small-24b-2507",
+    "voxtral-mini-4b-realtime-2602",
+];
 
 #[derive(Clone, Copy)]
 enum LoadState {

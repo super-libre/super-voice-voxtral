@@ -30,6 +30,7 @@ pub mod encoder;
 pub mod model;
 #[cfg(test)]
 mod parity;
+pub mod realtime;
 pub mod transformer;
 
 use std::sync::Arc;

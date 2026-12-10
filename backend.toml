@@ -124,3 +124,23 @@
         { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00010-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00010-of-00011.safetensors" },
         { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00011-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00011-of-00011.safetensors" },
     ]
+
+[[models]]
+    name = "voxtral-mini-4b-realtime-2602"
+    # Mistral's streaming model, run here over the whole clip each pass. It
+    # takes no language: it writes in the one it hears, so a requested
+    # language is accepted and not read. The context is applied as Voxtral
+    # Mini's is: its prompt has no place for it.
+    accepts_context = true
+    multilingual = true
+    primary_language = "en"
+    supported_languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it", "ar", "ru", "zh", "ja", "ko"]
+    supported_devices = ["gpu"]
+    estimated_vram_bytes = 12884901888
+    processing_interval_ms = 2000
+    prepare_files = ["models/voxtral-mini-4b-realtime-2602/config.json", "models/voxtral-mini-4b-realtime-2602/tekken.json"]
+    files = [
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602/resolve/main/config.json", destination = "models/voxtral-mini-4b-realtime-2602/config.json" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602/resolve/main/tekken.json", destination = "models/voxtral-mini-4b-realtime-2602/tekken.json" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602/resolve/main/model.safetensors", destination = "models/voxtral-mini-4b-realtime-2602/model.safetensors" },
+    ]

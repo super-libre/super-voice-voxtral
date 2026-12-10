@@ -36,7 +36,7 @@ use crate::voxtral::model::Taps;
 /// gather along the channels and arithmetic the fusion folds into the
 /// surrounding kernels.
 #[derive(Debug, Clone)]
-struct RotaryEmbedding {
+pub(crate) struct RotaryEmbedding {
     cos: Tensor<2>,
     sin: Tensor<2>,
     /// The channel each output channel is rotated with.
@@ -44,16 +44,21 @@ struct RotaryEmbedding {
 }
 
 impl RotaryEmbedding {
-    /// Tables for positions `0..positions`.
+    /// Tables for positions `0..positions` of heads `dim` wide.
     ///
     /// The frequencies are computed as candle computes them — `theta` narrowed
     /// to f32 first, then `theta^(2i / D)` in f32 — which keeps the tables
     /// bit-identical to candle's.
-    fn new(cfg: &TextConfig, positions: usize, dtype: DType, device: &Device) -> Self {
-        let dim = cfg.head_dim();
+    pub(crate) fn new(
+        dim: usize,
+        theta: f64,
+        positions: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Self {
         let half = dim / 2;
         #[allow(clippy::cast_possible_truncation)]
-        let theta = cfg.rope_theta as f32;
+        let theta = theta as f32;
         #[allow(clippy::cast_precision_loss)]
         let inv_freq: Vec<f32> = (0..dim)
             .step_by(2)
@@ -100,6 +105,23 @@ impl RotaryEmbedding {
         }
     }
 
+    /// The rows for `blocks` runs of `len` positions from 0, one run per
+    /// batch entry: `(blocks, 1, len, D)`.
+    pub(crate) fn blocks(&self, blocks: usize, len: usize) -> RotarySlice {
+        let dim = self.cos.dims()[1];
+        let rows = |table: &Tensor<2>| {
+            table
+                .clone()
+                .narrow(0, 0, blocks * len)
+                .reshape([blocks, 1, len, dim])
+        };
+        RotarySlice {
+            cos: rows(&self.cos),
+            sin: rows(&self.sin),
+            rotate: self.rotate.clone(),
+        }
+    }
+
     /// The rows for the one position held by `pos`, looked up on the device
     /// so the pass does not depend on the position's value.
     fn gather(&self, pos: &Tensor<1, Int>) -> RotarySlice {
@@ -115,7 +137,7 @@ impl RotaryEmbedding {
 
 /// The rotary tables narrowed to the positions of one forward pass.
 #[derive(Debug, Clone)]
-struct RotarySlice {
+pub(crate) struct RotarySlice {
     cos: Tensor<4>,
     sin: Tensor<4>,
     rotate: Tensor<1, Int>,
@@ -123,7 +145,7 @@ struct RotarySlice {
 
 impl RotarySlice {
     /// Applies RoPE to `xs` `(B, H, L, D)`.
-    fn apply(&self, xs: Tensor<4>) -> Tensor<4> {
+    pub(crate) fn apply(&self, xs: Tensor<4>) -> Tensor<4> {
         let rotated = xs.clone().select(3, self.rotate.clone());
         xs * self.cos.clone() + rotated * self.sin.clone()
     }
@@ -193,6 +215,12 @@ enum Step<'a> {
 pub struct TransformerState {
     rotary: RotaryEmbedding,
     caches: Vec<KvCache>,
+    /// Each layer's `1 + ada_rms_norm(t_cond)`, `(1, 1, hidden)`, for a
+    /// decoder conditioned on time; see [`Transformer::condition`].
+    ada_scales: Option<Vec<Tensor<3>>>,
+    /// Positions a query attends back to, itself included, when the decoder
+    /// attends through a sliding window.
+    window: Option<usize>,
     /// `0..capacity`, what a token's position is compared with to mask the
     /// positions after it.
     positions: Tensor<1, Int>,
@@ -205,13 +233,15 @@ impl TransformerState {
         let shape = [1, cfg.num_key_value_heads, capacity, cfg.head_dim()];
         let capacity_i64 = i64::try_from(capacity).expect("a capacity fits in i64");
         Self {
-            rotary: RotaryEmbedding::new(cfg, capacity, dtype, device),
+            rotary: RotaryEmbedding::new(cfg.head_dim(), cfg.rope_theta, capacity, dtype, device),
             caches: (0..cfg.num_hidden_layers)
                 .map(|_| KvCache {
                     k: Tensor::zeros(shape, (device, dtype)),
                     v: Tensor::zeros(shape, (device, dtype)),
                 })
                 .collect(),
+            ada_scales: None,
+            window: cfg.sliding_window,
             positions: Tensor::arange(0..capacity_i64, device),
             capacity,
         }
@@ -219,10 +249,16 @@ impl TransformerState {
 
     /// Additive mask `(1, 1, 1, capacity)` for one query at the position held
     /// by `pos`: `-1e9` on the positions after it, whose keys are zeros or
-    /// left over. In f32, where `exp(-1e9)` is exactly zero.
+    /// left over, and with a sliding window on those it no longer reaches. In
+    /// f32, where `exp(-1e9)` is exactly zero.
     fn mask(&self, pos: &Tensor<1, Int>) -> Tensor<4> {
-        (self.positions.clone() - pos.clone())
-            .greater_elem(0)
+        let offset = self.positions.clone() - pos.clone();
+        let mut hidden = offset.clone().greater_elem(0);
+        if let Some(window) = self.window {
+            let window = i64::try_from(window).expect("a window fits in i64");
+            hidden = hidden.bool_or(offset.lower_equal_elem(-window));
+        }
+        hidden
             .float()
             .cast(DType::F32)
             .mul_scalar(-1e9)
@@ -371,12 +407,42 @@ impl Attention {
     }
 }
 
+/// The time conditioning of Voxtral Realtime's decoder: a bottleneck from
+/// the time embedding to a per-channel scale on the MLP's input.
+#[derive(Module, Debug)]
+struct AdaRmsNorm {
+    linear1: Linear,
+    linear2: Linear,
+}
+
+impl AdaRmsNorm {
+    fn init(hidden: usize, bottleneck: usize, device: &Device) -> Self {
+        Self {
+            linear1: linear_config(hidden, bottleneck)
+                .with_bias(false)
+                .init(device),
+            linear2: linear_config(bottleneck, hidden)
+                .with_bias(false)
+                .init(device),
+        }
+    }
+
+    /// `1 + linear2(gelu(linear1(t_cond)))`: what the MLP's normalized input
+    /// is multiplied by. The exact GELU, as `transformers` computes it.
+    fn scale(&self, t_cond: Tensor<3>) -> Tensor<3> {
+        let hidden = burn::tensor::activation::gelu(self.linear1.forward(t_cond));
+        self.linear2.forward(hidden).add_scalar(1.0)
+    }
+}
+
 #[derive(Module, Debug)]
 struct DecoderLayer {
     self_attn: Attention,
     mlp: Mlp,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
+    /// Only in a decoder conditioned on time.
+    ada_rms_norm: Option<AdaRmsNorm>,
 }
 
 impl DecoderLayer {
@@ -391,6 +457,9 @@ impl DecoderLayer {
             mlp: Mlp::init(cfg, device),
             input_layernorm: norm(),
             post_attention_layernorm: norm(),
+            ada_rms_norm: cfg
+                .ada_rms_norm_dim
+                .map(|dim| AdaRmsNorm::init(cfg.hidden_size, dim, device)),
         }
     }
 
@@ -400,12 +469,18 @@ impl DecoderLayer {
         rotary: &RotarySlice,
         cache: &mut KvCache,
         step: Step<'_>,
+        ada_scale: Option<&Tensor<3>>,
     ) -> Tensor<3> {
         let xs = xs.clone()
             + self
                 .self_attn
                 .forward(self.input_layernorm.forward(xs), rotary, cache, step);
-        xs.clone() + self.mlp.forward(self.post_attention_layernorm.forward(xs))
+        let hidden = self.post_attention_layernorm.forward(xs.clone());
+        let hidden = match ada_scale {
+            Some(scale) => hidden * scale.clone(),
+            None => hidden,
+        };
+        xs + self.mlp.forward(hidden)
     }
 }
 
@@ -429,6 +504,24 @@ impl Transformer {
         }
     }
 
+    /// Conditions `state` on the time embedding `t_cond` `(1, 1, hidden)`:
+    /// each layer's scale is the same for every token, so it is computed once
+    /// per transcription rather than at every step. A decoder without time
+    /// conditioning leaves `state` as it is.
+    pub fn condition(&self, t_cond: &Tensor<3>, state: &mut TransformerState) {
+        let scales: Option<Vec<Tensor<3>>> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .ada_rms_norm
+                    .as_ref()
+                    .map(|ada| ada.scale(t_cond.clone()))
+            })
+            .collect();
+        state.ada_scales = scales;
+    }
+
     /// Runs `xs` `(B, L, hidden)`, whose first token sits at `offset`, and
     /// returns the normalized hidden states. Their keys and values are written
     /// into `state` at their positions.
@@ -446,11 +539,19 @@ impl Transformer {
             offset + seq_len,
             state.capacity
         );
+        // The prefill attends causally to everything before it; a sliding
+        // window would have to be a mask there, and no prompt is that long.
+        assert!(
+            state.window.is_none_or(|window| offset + seq_len <= window),
+            "a prefill to {} reaches past the decoder's window",
+            offset + seq_len
+        );
         let rotary = state.rotary.slice(offset, seq_len);
         let step = Step::Prefill { offset };
         let mut xs = xs;
         for (i, (layer, cache)) in self.layers.iter().zip(&mut state.caches).enumerate() {
-            xs = layer.forward(xs, &rotary, cache, step);
+            let scale = state.ada_scales.as_ref().map(|scales| &scales[i]);
+            xs = layer.forward(xs, &rotary, cache, step, scale);
             taps.record_with(|| format!("dec.layer.{i}"), &xs);
         }
         let xs = self.norm.forward(xs);
@@ -471,8 +572,9 @@ impl Transformer {
         let mask = state.mask(pos);
         let step = Step::Decode { pos, mask: &mask };
         let mut xs = xs;
-        for (layer, cache) in self.layers.iter().zip(&mut state.caches) {
-            xs = layer.forward(xs, &rotary, cache, step);
+        for (i, (layer, cache)) in self.layers.iter().zip(&mut state.caches).enumerate() {
+            let scale = state.ada_scales.as_ref().map(|scales| &scales[i]);
+            xs = layer.forward(xs, &rotary, cache, step, scale);
         }
         self.norm.forward(xs)
     }

@@ -181,7 +181,7 @@ fn mel_frame(hann: &[f32], samples: &[f32], filters: &[f32], frame: usize, out: 
 
 /// Recursive radix-2 FFT, falling back to a DFT on odd sizes. Returns
 /// interleaved `re, im` pairs.
-fn fft(input: &[f32]) -> Vec<f32> {
+pub(crate) fn fft(input: &[f32]) -> Vec<f32> {
     let n = input.len();
     if n == 1 {
         return vec![input[0], 0.0];
