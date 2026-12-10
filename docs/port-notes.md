@@ -210,8 +210,7 @@ From Burn `1e9de733` (`qwen3-tts`) and CubeCL `46f7861b`
 
 ## Voxtral Mini 4B Realtime
 
-Measured 2026-12-10 on the RTX 3090, CUDA, f16, with other processes sharing
-the card.
+Measured 2026-12-10 on the RTX 3090, CUDA, f16.
 
 ### Parity
 
@@ -231,23 +230,71 @@ reference's word for word.
 
 ### Load and transcription
 
+Measured on an otherwise idle card, with the decoding step captured as a
+graph (see below):
+
 | | |
 |---|---|
-| prepare from an empty kernel cache | 153 s, peak 4.7 GiB |
-| load after it | 27 s, peak 9.7 GiB |
-| kernel-cache entries a prepare writes | 1266, and 6 more at the load after it |
+| prepare from an empty kernel cache | 145 s, peak 4.7 GiB |
+| load after it | 9.4 s, peak 9.7 GiB |
+| kernel-cache entries a prepare writes | 1344, and 6 more at the load after it |
 | idle after a load | 8.9 GiB |
-| 11 s clip | 3.3–3.6 s |
-| 33 s clip | 9.2–9.8 s |
+| 11 s clip | 1.7 s |
+| 33 s clip | 4.5–4.7 s |
+
+Before the capture, with each step run as plain operations and its token
+read back, the same clips took 3.3–3.6 s and 8.6–9.8 s.
 
 - **Why it is slower than Voxtral Mini.** It writes a token for every 80 ms
   of audio, plus the 39 of the prompt's padding and 17 more of right padding:
-  148 decoding steps for the 11 s clip, where Voxtral Mini writes 27. Each step
-  costs about the same as one of Voxtral Mini's.
-- **Reading each token.** Feeding each step's argmax back on the device and
-  reading the tokens once at the end measured slower, 5.8 s against 3.5 s for
-  the 11 s clip, so each token is read as it is made.
+  148 decoding steps for the 11 s clip, where Voxtral Mini writes 27.
 - **A prepare that ran out of memory.** With other processes holding most of
   the card, a prepare logged out-of-memory warnings and still reported
   `prepared`, and the load after it failed its warm-up with the device out of
   memory. The same run on a quieter card went through.
+
+### The decoding step
+
+`src/voxtral/realtime/bench.rs` times a step on a full-size model with every
+weight zero, which costs what the real one does. Set
+`SUPER_VOICE_BENCH_CONFIG` to the checkpoint's `config.json`; without it the
+tests there return at once. On the idle RTX 3090:
+
+| | per step |
+|---|---|
+| the 26 decoder layers, as plain operations | 12.9 ms, all of it spent queueing them |
+| the logits and their argmax | 1.0 ms |
+| a step, its token read back | 15.4 ms |
+| a step, its token kept on the device | 12.9 ms |
+| a step replayed from a captured graph | 9.3–9.7 ms |
+
+- **The host was the bottleneck.** Run as plain operations, a step is about
+  1,800 tensor operations, and each goes through Burn's fusion thread, which
+  plans it and hands its launches to the CUDA thread: a matmul costs 20–30 µs
+  of host time, a reduction about 16 µs. Sampled with gdb, the fusion thread
+  was busy in every sample and the main thread waited on it; the GPU, which
+  needs about 8 ms for a step's 6 GB of weights, waited on both.
+- **Captured.** `VoxtralRealtime::decode_captured` captures the step once per
+  transcription with `burn::tensor::capture` and replays it, one driver call a
+  step, as the fork's `qwen3-tts` example does its talker's. The step was
+  already one computation at every position (the position a device tensor,
+  the caches preallocated and masked), so the capture only needed the token
+  fed back on the device: the step ends by writing its argmax into the buffer
+  the next one reads and into a buffer of every token by position, which the
+  host reads once, after the last step. The model writes the end-of-sequence
+  token, if at all, at the end of the audio, so nothing is lost by not
+  stopping there; what follows it is dropped. The capture costs 70–100 ms a
+  transcription, the warm-up included. `just parity-realtime` holds the
+  captured tokens to the reference's as well.
+- **Reading each token back** cost 2.5 ms a step: the read drains the queue
+  and the GPU idles until the next step is queued. An earlier measurement put
+  the device-side feedback slower, 5.8 s against 3.5 s for the 11 s clip, but
+  it was taken while another process kept the card busy, and does not hold.
+- **Autotuning on a busy card.** The tuned kernels are cached. A cache filled
+  while another process kept the card at 100% made the captured step take
+  18.5 ms, against 9.3 ms with a cache tuned on the idle card: the tuning had
+  timed its candidates under contention and kept slow ones. The cache keeps
+  them until it is cleared.
+- **Vulkan** has no graphs, so a replay runs the step as plain operations; it
+  still keeps the token on the device. 109 steps took 1.2 s there, about
+  11 ms a step.

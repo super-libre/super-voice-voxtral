@@ -77,11 +77,11 @@ const WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
 /// [`WARM_UP_CACHE_ENTRIES`] for Voxtral Realtime. Only CUDA's is measured;
 /// the others are Voxtral's counts scaled by the ratio CUDA's bear.
 const REALTIME_WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
-    1272
+    1350
 } else if cfg!(feature = "rocm") {
-    383
+    406
 } else {
-    603
+    640
 };
 
 /// The clips Voxtral Realtime's warm-up transcribes, in seconds of silence:
@@ -561,11 +561,16 @@ impl VoxtralEngine {
                 let audio = model
                     .encode_audio(&mel, &mut Taps::off())
                     .map_err(|e| anyhow::anyhow!("Failed to encode the audio: {e}"))?;
+                // The warm-up's tokens only bound its steps here: the steps
+                // a transcription takes are captured and replayed, feeding
+                // the model's own tokens back on the device, and that is
+                // what the warm-up must run.
                 model.generate(
                     prompt,
                     &audio,
                     streaming.delay_tokens,
-                    forced,
+                    None,
+                    forced.map(<[u32]>::len),
                     &mut Taps::off(),
                 )
             }

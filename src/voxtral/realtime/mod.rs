@@ -32,17 +32,21 @@
 //! `parity/voxtral_realtime_reference.py` at the root of the repository).
 
 pub mod audio;
+#[cfg(test)]
+mod bench;
 pub mod config;
 pub mod encoder;
 #[cfg(test)]
 mod parity;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use burn::prelude::*;
-use burn::tensor::DType;
+use burn::tensor::{DType, IndexingUpdateOp, capture};
 
 use crate::voxtral::encoder::Projector;
 use crate::voxtral::model::{LanguageModel, Taps, Zeros, load_shards};
@@ -205,13 +209,19 @@ impl VoxtralRealtime {
     /// end-of-sequence token, which it includes.
     ///
     /// `forced` feeds those tokens back instead of the model's own and stops
-    /// after them, as [`crate::voxtral::model::Voxtral::generate`]'s does.
+    /// after them, as [`crate::voxtral::model::Voxtral::generate`]'s does;
+    /// `limit` stops after that many tokens.
+    ///
+    /// The steps replay a captured graph, see [`Self::decode_captured`],
+    /// unless `forced` or the taps ask for what a graph cannot give: tokens
+    /// of the caller's, and the logits of every step.
     pub fn generate(
         &self,
         input_ids: &[u32],
         audio: &AudioTokens,
         delay_tokens: usize,
         forced: Option<&[u32]>,
+        limit: Option<usize>,
         taps: &mut Taps,
     ) -> Result<Vec<u32>, String> {
         let positions = audio.tokens;
@@ -223,6 +233,7 @@ impl VoxtralRealtime {
         }
         let steps = positions - prompt_len;
         let steps = forced.map_or(steps, |f| f.len().min(steps));
+        let steps = limit.map_or(steps, |limit| limit.min(steps));
         let lm = &self.model.language_model;
         let capacity = positions.next_multiple_of(CACHE_GRANULE);
         // The audio as long as the caches, so that the row a step adds is
@@ -251,15 +262,34 @@ impl VoxtralRealtime {
             + audio.clone().narrow(0, 0, prompt_len).unsqueeze::<3>();
         taps.record("dec.embeds", &embeds);
         let hidden = lm.model.transformer.forward(embeds, 0, &mut state, taps);
-        let mut logits = lm.logits(hidden.narrow(1, prompt_len - 1, 1));
+        let logits = lm.logits(hidden.narrow(1, prompt_len - 1, 1));
 
+        if forced.is_some() || taps.is_on() {
+            return self.decode_eager(logits, &audio, prompt_len, steps, forced, &mut state, taps);
+        }
+        self.decode_captured(logits, audio, prompt_len, steps, state)
+    }
+
+    /// The steps after the prompt as plain operations, reading each token
+    /// back: what `forced` and the taps need, which the captured steps of
+    /// [`Self::decode_captured`] cannot give.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_eager(
+        &self,
+        mut logits: Tensor<1>,
+        audio: &Tensor<2>,
+        prompt_len: usize,
+        steps: usize,
+        forced: Option<&[u32]>,
+        state: &mut TransformerState,
+        taps: &mut Taps,
+    ) -> Result<Vec<u32>, String> {
+        let lm = &self.model.language_model;
         let mut tokens = Vec::with_capacity(steps);
         for step in 0..steps {
             taps.record_with(|| format!("logits.{step}"), &logits);
             // A failed read is the request's error, not a panic; see
-            // `Voxtral::generate`. Reading each token, rather than feeding
-            // it back on the device and reading them all at the end, also
-            // measured faster: 3.5 s against 5.8 s for an 11 s clip.
+            // `Voxtral::generate`.
             let token = logits
                 .argmax(0)
                 .try_into_scalar::<i64>()
@@ -274,11 +304,148 @@ impl VoxtralRealtime {
             let pos = Tensor::<1, Int>::from_data([pos], &self.device);
             let embeds = lm.embed(&[next], &self.device)
                 + audio.clone().select(0, pos.clone()).unsqueeze::<3>();
-            let hidden = lm.model.transformer.forward_at(embeds, &pos, &mut state);
+            let hidden = lm.model.transformer.forward_at(embeds, &pos, state);
             logits = lm.logits(hidden);
         }
         Ok(tokens)
     }
+
+    /// The steps after the prompt, `logits` the prompt's last, with the step
+    /// captured once as a graph and replayed; see [`Step`]. Every token stays
+    /// on the device, fed to the next step there, and the host reads them
+    /// once, after the last step: the number of steps is known up front, so
+    /// all a read per step would buy is stopping at the end-of-sequence
+    /// token, which the model writes, if at all, at the end of the audio.
+    /// What follows it is dropped.
+    fn decode_captured(
+        &self,
+        logits: Tensor<1>,
+        audio: Tensor<2>,
+        prompt_len: usize,
+        steps: usize,
+        state: TransformerState,
+    ) -> Result<Vec<u32>, String> {
+        let capacity = audio.dims()[0];
+        let buffers = Rc::new(RefCell::new(Step {
+            state,
+            token: Tensor::zeros([1], &self.device),
+            pos: Tensor::zeros([1], &self.device),
+            tokens: Tensor::zeros([capacity], &self.device),
+        }));
+        let lm = self.model.language_model.clone();
+        let step = Rc::clone(&buffers);
+        let mut run: Box<dyn FnMut() -> Tensor<1, Int>> = Box::new(move || {
+            let step = &mut *step.borrow_mut();
+            let pos = step.pos.clone();
+            let embeds = lm
+                .model
+                .embed_tokens
+                .forward(step.token.clone().reshape([1, 1]))
+                + audio.clone().select(0, pos.clone()).unsqueeze::<3>();
+            let hidden = lm
+                .model
+                .transformer
+                .forward_at(embeds, &pos, &mut step.state);
+            let next = lm.logits(hidden).argmax(0);
+            step.tokens.inplace(|tokens| {
+                tokens.select_assign(0, pos, next.clone(), IndexingUpdateOp::Assign)
+            });
+            step.token
+                .inplace(|token| token.slice_assign(0..1, next.clone()));
+            next
+        });
+        let graph = if steps > 1 {
+            // The runs before and during the capture write their keys and
+            // values at the last position, which no step reaches, and a
+            // token of their own, overwritten below. The first run compiles
+            // and tunes the step's kernels outside the capture, which would
+            // otherwise keep every buffer the tuning allocates.
+            buffers
+                .borrow_mut()
+                .write_position(capacity - 1, &self.device);
+            run()
+                .try_into_data()
+                .map_err(|err| format!("running the decoding step failed: {err}"))?;
+            Some(capture(&self.device, run))
+        } else {
+            None
+        };
+
+        // The prompt's last logits give the first token, at the prompt's
+        // last position.
+        let first = logits.argmax(0);
+        {
+            let step = &mut *buffers.borrow_mut();
+            step.write_position(prompt_len - 1, &self.device);
+            let at = step.pos.clone();
+            step.tokens.inplace(|tokens| {
+                tokens.select_assign(0, at, first.clone(), IndexingUpdateOp::Assign)
+            });
+            step.token.inplace(|token| token.slice_assign(0..1, first));
+        }
+        if let Some(mut graph) = graph {
+            for step in 0..steps - 1 {
+                buffers
+                    .borrow_mut()
+                    .write_position(prompt_len + step, &self.device);
+                // Safety: every buffer the step reads or writes is the
+                // model's, `buffers`' or the closure's, all alive until the
+                // graph is dropped below; the position written above and the
+                // read after the loop go through the same device client as
+                // the replay; and nothing else touches those buffers.
+                let _ = unsafe { graph.replay() };
+            }
+            // Read below, after the last replay; the graph goes first, while
+            // every buffer it was captured on is still there.
+            let tokens = buffers.borrow().tokens.clone();
+            let read = tokens.narrow(0, prompt_len - 1, steps).try_into_data();
+            drop(graph);
+            return read_tokens(read);
+        }
+        let tokens = buffers.borrow().tokens.clone();
+        read_tokens(tokens.narrow(0, prompt_len - 1, steps).try_into_data())
+    }
+}
+
+/// The buffers a captured decoding step reads and writes, in place, at the
+/// addresses it was captured with: the decoder's caches, the token the step
+/// reads and the position it is at, both written before each replay or by
+/// the step before, and every token so far, by position.
+struct Step {
+    state: TransformerState,
+    token: Tensor<1, Int>,
+    pos: Tensor<1, Int>,
+    tokens: Tensor<1, Int>,
+}
+
+impl Step {
+    /// Writes `pos` into the position buffer, in place: it is what a captured
+    /// step reads its position from, so it must stay where it is.
+    fn write_position(&mut self, pos: usize, device: &Device) {
+        let pos = i64::try_from(pos).expect("a position fits in i64");
+        let at = Tensor::<1, Int>::from_data([pos], device);
+        self.pos.inplace(|buffer| buffer.slice_assign(0..1, at));
+    }
+}
+
+/// The token ids of a read, up to the end-of-sequence token, which they
+/// include. A failed read — the device out of memory, say — is the request's
+/// error, not a panic; see `Voxtral::generate`.
+fn read_tokens(read: Result<TensorData, burn::tensor::ExecutionError>) -> Result<Vec<u32>, String> {
+    let ids = read
+        .map_err(|err| format!("reading the tokens failed: {err}"))?
+        .convert::<i64>()
+        .try_into_vec::<i64>()
+        .map_err(|err| format!("reading the tokens failed: {err:?}"))?;
+    let mut tokens = Vec::with_capacity(ids.len());
+    for id in ids {
+        let token = u32::try_from(id).map_err(|_| "the argmax is not a token id")?;
+        tokens.push(token);
+        if token == EOS {
+            break;
+        }
+    }
+    Ok(tokens)
 }
 
 #[cfg(test)]

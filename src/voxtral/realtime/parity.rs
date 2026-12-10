@@ -22,7 +22,9 @@
 //! reference's, so the comparison starts from identical input. Each layer
 //! reads the port's own output of the layer before. The decoding steps are
 //! teacher-forced with the reference's tokens, so every step's logits are
-//! compared even past a near-tie.
+//! compared even past a near-tie. A second run decodes as a transcription
+//! does, through the captured step, and its tokens are held to the
+//! reference's too.
 
 use std::path::{Path, PathBuf};
 
@@ -135,6 +137,7 @@ fn layers_match_transformers() {
             &audio,
             streaming.delay_tokens,
             Some(&tokens),
+            None,
             &mut taps,
         )
         .expect("generating");
@@ -192,6 +195,22 @@ fn layers_match_transformers() {
             "a tap drifted {worst_rel:.3e} from the reference"
         );
     }
+    // A transcription's steps replay a captured graph, which the taps cannot
+    // see into; its tokens are what it can be checked by.
+    let captured = model
+        .generate(
+            &input_ids,
+            &audio,
+            streaming.delay_tokens,
+            None,
+            None,
+            &mut Taps::off(),
+        )
+        .expect("generating through the captured step");
+    assert_eq!(
+        captured, tokens,
+        "the captured step diverged from the reference's tokens"
+    );
     let (_, metadata) = SafeTensors::read_metadata(&bytes).expect("the dump's metadata");
     if let Some(text) = metadata.metadata().as_ref().and_then(|m| m.get("text")) {
         let decoded = tokenizer
