@@ -56,6 +56,19 @@ impl RotaryEmbedding {
         dtype: DType,
         device: &Device,
     ) -> Self {
+        Self::rows(dim, theta, 0, positions, dtype, device)
+    }
+
+    /// Tables for positions `start..start + len` only, row `i` holding
+    /// position `start + i`: the rows [`Self::new`] would hold there.
+    fn rows(
+        dim: usize,
+        theta: f64,
+        start: usize,
+        len: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Self {
         let half = dim / 2;
         #[allow(clippy::cast_possible_truncation)]
         let theta = theta as f32;
@@ -64,9 +77,9 @@ impl RotaryEmbedding {
             .step_by(2)
             .map(|i| 1f32 / theta.powf(i as f32 / dim as f32))
             .collect();
-        let mut cos = Vec::with_capacity(positions * dim);
-        let mut sin = Vec::with_capacity(positions * dim);
-        for pos in 0..positions {
+        let mut cos = Vec::with_capacity(len * dim);
+        let mut sin = Vec::with_capacity(len * dim);
+        for pos in start..start + len {
             #[allow(clippy::cast_precision_loss)]
             let angles: Vec<f32> = inv_freq.iter().map(|freq| pos as f32 * freq).collect();
             // Both halves see the same angle; the first half subtracts its
@@ -80,12 +93,26 @@ impl RotaryEmbedding {
             .chain(0..half)
             .map(|i| i64::try_from(i).expect("a head dimension fits in i64"))
             .collect();
-        let shape = [positions, dim];
+        let shape = [len, dim];
         Self {
             cos: Tensor::<2>::from_data(TensorData::new(cos, shape), device).cast(dtype),
             sin: Tensor::<2>::from_data(TensorData::new(sin, shape), device).cast(dtype),
             rotate: Tensor::<1, Int>::from_data(TensorData::new(rotate, [dim]), device),
         }
+    }
+
+    /// The rows for positions `start..start + len`, broadcastable over `(B,
+    /// H, len, D)`, computed for those positions alone: a stream's, whose
+    /// positions have no end to build a table up to.
+    pub(crate) fn span(
+        dim: usize,
+        theta: f64,
+        start: usize,
+        len: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> RotarySlice {
+        Self::rows(dim, theta, start, len, dtype, device).slice(0, len)
     }
 
     /// The rows for `seq_len` positions from `offset`, broadcastable over
@@ -245,6 +272,37 @@ impl TransformerState {
             positions: Tensor::arange(0..capacity_i64, device),
             capacity,
         }
+    }
+
+    /// The positions the state holds.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Makes room for `capacity` positions, keeping the keys and values
+    /// written so far. The caches move, so a graph captured over them must
+    /// be dropped before, and captured again after.
+    pub fn grow(&mut self, cfg: &TextConfig, capacity: usize) {
+        if capacity <= self.capacity {
+            return;
+        }
+        let old = self.capacity;
+        let grown = |cache: &Tensor<4>| {
+            let [b, h, _, d] = cache.dims();
+            Tensor::zeros([b, h, capacity, d], (&cache.device(), cache.dtype()))
+                .slice_assign([0..b, 0..h, 0..old, 0..d], cache.clone())
+        };
+        for cache in &mut self.caches {
+            cache.k = grown(&cache.k);
+            cache.v = grown(&cache.v);
+        }
+        let device = self.positions.device();
+        let dtype = self.rotary.cos.dtype();
+        self.rotary =
+            RotaryEmbedding::new(cfg.head_dim(), cfg.rope_theta, capacity, dtype, &device);
+        let capacity_i64 = i64::try_from(capacity).expect("a capacity fits in i64");
+        self.positions = Tensor::arange(0..capacity_i64, &device);
+        self.capacity = capacity;
     }
 
     /// Additive mask `(1, 1, 1, capacity)` for one query at the position held

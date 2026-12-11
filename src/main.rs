@@ -16,10 +16,12 @@
 
 mod inference;
 mod progress;
+mod session;
 mod vocabulary;
 mod voxtral;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context;
@@ -98,6 +100,8 @@ struct AppState {
     /// The prepare in flight, which a load waits for before it maps any
     /// weights.
     prepare: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Whether a realtime session is open; there is one at a time.
+    session: AtomicBool,
 }
 
 /// Names the Unix socket to bind.
@@ -152,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
         status: Mutex::new(Status::default()),
         engine: Mutex::new(None),
         prepare: Mutex::new(None),
+        session: AtomicBool::new(false),
     });
 
     let app = router(state);
@@ -171,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
             let svc = TowerToHyperService::new(app);
             if let Err(e) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, svc)
+                .with_upgrades()
                 .await
             {
                 log::debug!("connection ended: {e}");
@@ -188,6 +194,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/prepare", post(prepare))
         .route("/v1/load", post(load))
         .route("/v1/transcribe", post(transcribe))
+        .route("/v1/transcribe/realtime", get(session::realtime))
         .route("/v1/cancel", post(cancel))
         // Audio payloads (f32 arrays as JSON) easily exceed the 2 MB default.
         .layer(DefaultBodyLimit::disable())
@@ -509,6 +516,7 @@ mod tests {
             status: Mutex::new(Status::default()),
             engine: Mutex::new(None),
             prepare: Mutex::new(None),
+            session: AtomicBool::new(false),
         })
     }
 

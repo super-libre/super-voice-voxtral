@@ -93,6 +93,120 @@ pub fn log_mel_spectrogram(samples: &[f32], filters: &[f32]) -> Vec<f32> {
     mel
 }
 
+/// The spectrogram of a stream, computed frame by frame as its samples
+/// come: the frames [`log_mel_spectrogram`] makes of the stream padded as
+/// [`pad`] pads a clip, each as soon as the samples it reads are in.
+///
+/// The stream starts with the left padding's silence, so the reflection at
+/// its start reads zeros, as here; and [`Self::end`] adds the right
+/// padding's, so the reflection at its end does too.
+pub struct MelStream {
+    samples: Vec<f32>,
+    /// `(frames, N_MELS)`, row-major: a frame is appended as a row.
+    frames: Vec<f32>,
+    hann: Vec<f32>,
+    ended: bool,
+}
+
+impl MelStream {
+    /// A stream with nothing but its left padding yet.
+    pub fn new(streaming: &Streaming) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let hann = (0..N_FFT)
+            .map(|i| 0.5 * (1.0 - ((2.0 * PI * i as f32) / N_FFT as f32).cos()))
+            .collect();
+        Self {
+            samples: vec![0.0; streaming.left_pad_tokens * streaming.samples_per_token],
+            frames: Vec::new(),
+            hann,
+            ended: false,
+        }
+    }
+
+    /// Appends `samples` and computes the frames they complete.
+    pub fn push(&mut self, samples: &[f32], filters: &[f32]) {
+        assert!(!self.ended, "samples pushed after the stream's end");
+        self.samples.extend_from_slice(samples);
+        self.compute(filters);
+    }
+
+    /// Ends the stream: the right padding, and every frame left.
+    pub fn end(&mut self, streaming: &Streaming, filters: &[f32]) {
+        if self.ended {
+            return;
+        }
+        let token = streaming.samples_per_token;
+        let right =
+            (token - self.samples.len() % token) % token + streaming.right_pad_tokens() * token;
+        self.samples.resize(self.samples.len() + right, 0.0);
+        self.ended = true;
+        self.compute(filters);
+    }
+
+    /// Whether [`Self::end`] has been called.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The stream's samples so far, its padding included.
+    pub fn samples(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// The frames computed so far.
+    pub fn frames(&self) -> usize {
+        self.frames.len() / N_MELS
+    }
+
+    /// Frames `start..start + len`, `(N_MELS, len)` row-major as the encoder
+    /// reads them, zeros for those before the stream or not yet computed.
+    pub fn window(&self, start: isize, len: usize) -> Vec<f32> {
+        let frames = self.frames();
+        let mut out = vec![0.0; N_MELS * len];
+        for i in 0..len {
+            let Some(f) = start
+                .checked_add_unsigned(i)
+                .and_then(|f| usize::try_from(f).ok())
+                .filter(|&f| f < frames)
+            else {
+                continue;
+            };
+            for m in 0..N_MELS {
+                out[m * len + i] = self.frames[f * N_MELS + m];
+            }
+        }
+        out
+    }
+
+    fn compute(&mut self, filters: &[f32]) {
+        let half = N_FFT / 2;
+        let len = self.samples.len();
+        // A frame reads the half window either side of its hop. The last
+        // frame of an ended stream is dropped, as the whole clip's is.
+        let total = if self.ended {
+            len / HOP_LENGTH
+        } else {
+            (len + 1).saturating_sub(half).div_ceil(HOP_LENGTH)
+        };
+        let floor = GLOBAL_LOG_MEL_MAX - 8.0;
+        let mut window = vec![0.0f32; N_FFT];
+        let mut energies = Vec::with_capacity(N_MELS);
+        for frame in self.frames()..total {
+            for (i, x) in window.iter_mut().enumerate() {
+                *x = (frame * HOP_LENGTH + i)
+                    .checked_sub(half)
+                    .and_then(|at| self.samples.get(at))
+                    .copied()
+                    .unwrap_or(0.0);
+            }
+            energies.clear();
+            mel_frame(&self.hann, &window, filters, 0, &mut energies);
+            self.frames
+                .extend(energies.iter().map(|v| (v.max(floor) + 4.0) / 4.0));
+        }
+    }
+}
+
 /// Append the `N_MELS` log10 energies of frame `frame` of the reflected
 /// clip to `out`.
 fn mel_frame(hann: &[f32], reflected: &[f32], filters: &[f32], frame: usize, out: &mut Vec<f32>) {
@@ -124,6 +238,49 @@ mod tests {
         left_pad_tokens: 32,
         delay_tokens: 6,
     };
+
+    /// Pushed in pieces of any size, a stream's spectrogram is the padded
+    /// clip's, frame for frame: every frame is computed from the same
+    /// samples, in the same order.
+    #[allow(clippy::float_cmp)]
+    #[test]
+    fn a_streams_spectrogram_is_the_padded_clips() {
+        #[allow(clippy::cast_precision_loss)]
+        let samples: Vec<f32> = (0..21_337)
+            .map(|i| (i as f32 * 0.031).sin() * 0.5 + (i as f32 * 0.0007).cos() * 0.2)
+            .collect();
+        let filters = mel_filters();
+        let whole = log_mel_spectrogram(&pad(&samples, &STREAMING), &filters);
+        let frames = whole.len() / N_MELS;
+        for piece in [1, 160, 1280, 4001] {
+            let mut stream = MelStream::new(&STREAMING);
+            let mut seen = 0;
+            for samples in samples.chunks(piece) {
+                stream.push(samples, &filters);
+                // A frame, once computed, is final: none goes back.
+                assert!(stream.frames() >= seen);
+                seen = stream.frames();
+            }
+            stream.end(&STREAMING, &filters);
+            assert_eq!(stream.frames(), frames, "pieces of {piece}");
+            let ours = stream.window(0, frames);
+            assert_eq!(ours, whole, "pieces of {piece}");
+        }
+    }
+
+    /// Before the end, only the frames whose samples are all in are
+    /// computed: those of the half window past the last sample wait.
+    #[test]
+    fn a_frame_waits_for_its_window() {
+        let filters = mel_filters();
+        let mut stream = MelStream::new(&STREAMING);
+        let left = 32 * 1280;
+        stream.push(&[], &filters);
+        assert_eq!(stream.frames(), (left - 200) / HOP_LENGTH + 1);
+        stream.push(&[0.0; 1280], &filters);
+        // Frame f reads samples up to f * 160 + 199.
+        assert_eq!(stream.frames(), (left + 1280 - 200) / HOP_LENGTH + 1);
+    }
 
     // The samples are copied, not computed: they compare exactly.
     #[allow(clippy::float_cmp)]

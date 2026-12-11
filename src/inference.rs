@@ -90,6 +90,10 @@ const REALTIME_WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
 /// the first time.
 const REALTIME_WARM_UP_SECONDS: [usize; 3] = [11, 26, 30];
 
+/// The silence Voxtral Realtime's warm-up streams through a session, in
+/// seconds: enough for its decoder to take steps.
+const REALTIME_WARM_UP_STREAM_SECONDS: usize = 3;
+
 /// Encoder and decoder layers the kernel build keeps, see
 /// [`VoxtralEngine::build_kernels`]: two, so that what runs between one layer
 /// and the next is there too.
@@ -471,6 +475,9 @@ impl VoxtralEngine {
                 break;
             }
         }
+        if matches!(self.model, Model::Realtime { .. }) {
+            result = result.and_then(|tokens| self.warm_up_stream().map(|()| tokens));
+        }
         self.model.release_scratch();
         let tokens = result
             .with_context(|| format!("the warm-up failed after {:.1?}", started.elapsed()))?;
@@ -482,6 +489,20 @@ impl VoxtralEngine {
             tokens.len(),
             crate::progress::cache_entries().saturating_sub(entries)
         );
+        Ok(())
+    }
+
+    /// A realtime session over [`REALTIME_WARM_UP_STREAM_SECONDS`] of
+    /// silence, in the pieces the daemon sends: what a session runs that a
+    /// clip does not, the encoder a chunk at a time and the decoder at a
+    /// session's size.
+    fn warm_up_stream(&self) -> Result<()> {
+        let mut stream = self.stream()?;
+        let silence = vec![0.0; REALTIME_WARM_UP_STREAM_SECONDS * SAMPLE_RATE as usize];
+        for piece in silence.chunks(1280) {
+            stream.push(piece)?;
+        }
+        stream.finish()?;
         Ok(())
     }
 
@@ -517,6 +538,25 @@ impl VoxtralEngine {
             started.elapsed()
         );
         Ok(post_process_transcription(&text))
+    }
+
+    /// A transcription of audio as it comes, for a realtime session; see
+    /// [`realtime::stream`]. Only Voxtral Realtime streams.
+    pub fn stream(&self) -> Result<RealtimeStream<'_>> {
+        let Model::Realtime {
+            model,
+            streaming,
+            prompt,
+        } = &self.model
+        else {
+            anyhow::bail!("the loaded model is not a realtime model");
+        };
+        Ok(RealtimeStream {
+            stream: model.stream(prompt, streaming),
+            engine: self,
+            samples: 0,
+            started: std::time::Instant::now(),
+        })
     }
 
     /// Hand the last transcription's working memory back to the driver.
@@ -576,6 +616,53 @@ impl VoxtralEngine {
             }
         }
         .map_err(|e| anyhow::anyhow!("Failed to generate tokens: {e}"))
+    }
+}
+
+/// A transcription in progress over a realtime session's audio.
+pub struct RealtimeStream<'e> {
+    stream: realtime::stream::Stream<'e>,
+    engine: &'e VoxtralEngine,
+    samples: usize,
+    started: std::time::Instant,
+}
+
+impl RealtimeStream<'_> {
+    /// Takes 16 kHz `samples` in, and returns the transcript so far.
+    pub fn push(&mut self, samples: &[f32]) -> Result<String> {
+        self.samples += samples.len();
+        self.stream
+            .push(samples, &self.engine.mel_filters)
+            .map_err(|e| anyhow::anyhow!("Failed to transcribe the stream: {e}"))?;
+        let tokens = self
+            .stream
+            .tokens()
+            .map_err(|e| anyhow::anyhow!("Failed to transcribe the stream: {e}"))?;
+        self.text(&tokens)
+    }
+
+    /// Ends the stream and returns its transcript.
+    pub fn finish(mut self) -> Result<String> {
+        let tokens = self
+            .stream
+            .end(&self.engine.mel_filters)
+            .map_err(|e| anyhow::anyhow!("Failed to transcribe the stream: {e}"))?;
+        info!(
+            "streamed {:.1}s of audio into {} tokens over {:.1?}",
+            seconds(self.samples),
+            tokens.len(),
+            self.started.elapsed()
+        );
+        self.text(&tokens)
+    }
+
+    fn text(&self, tokens: &[u32]) -> Result<String> {
+        let text = self
+            .engine
+            .tokenizer
+            .decode(tokens, tekken::SpecialTokenPolicy::Ignore)
+            .map_err(|e| anyhow::anyhow!("Failed to decode tokens: {e}"))?;
+        Ok(post_process_transcription(&text))
     }
 }
 

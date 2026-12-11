@@ -15,7 +15,9 @@
     version = "0.2.1"
     kind = "subprocess"
     entrypoint = "super-voice-backend-voxtral"
-    contract = "v4"
+    # v5: Voxtral Mini 4B Realtime serves realtime sessions. Super Voice
+    # 0.4.0 is the first daemon to read it.
+    contract = "v5"
     # Super STT releases refuse any other product, and Super Voice reads this
     # one as its own.
     product = "super-stt"
@@ -24,6 +26,11 @@
 
 [network]
     allowed_hosts = []
+
+# The backend serves realtime sessions, `GET /v1/transcribe/realtime`, for
+# the models that declare `realtime`.
+[capabilities]
+    websocket = true
 
 [[assets.subprocess]]
     file = "voxtral-x86_64-unknown-linux-gnu-cuda12.tar.gz"
@@ -127,10 +134,13 @@
 
 [[models]]
     name = "voxtral-mini-4b-realtime-2602"
-    # Mistral's streaming model, run here over the whole clip each pass. It
-    # takes no language: it writes in the one it hears, so a requested
-    # language is accepted and not read. The context is applied as Voxtral
-    # Mini's is: its prompt has no place for it.
+    # Mistral's streaming model. The daemon streams a take to it as it
+    # records, and it writes each word about half a second after it is said;
+    # `POST /v1/transcribe` serves it too, over the whole clip, which is what
+    # the daemon falls back to. It takes no language: it writes in the one it
+    # hears, so a requested language is accepted and not read. The context
+    # is applied as Voxtral Mini's is: its prompt has no place for it.
+    realtime = true
     accepts_context = true
     multilingual = true
     primary_language = "en"

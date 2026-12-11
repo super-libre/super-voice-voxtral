@@ -298,3 +298,44 @@ tests there return at once. On the idle RTX 3090:
 - **Vulkan** has no graphs, so a replay runs the step as plain operations; it
   still keeps the token on the device. 109 steps took 1.2 s there, about
   11 ms a step.
+
+### Realtime sessions
+
+`GET /v1/transcribe/realtime` (contract v5) streams a take to the model as
+the daemon records it; `src/session.rs` serves it, and
+`src/voxtral/realtime/stream.rs` transcribes it. The stream is padded as an
+offline clip is, silence on the left from the start and on the right at
+`stop`, and it writes the tokens the whole clip does: the gated test there
+holds a stream pushed in pieces of 333, 1280 and 4000 samples, with a decoder
+that grows twice on the way, to the whole clip's tokens, all 148 of them for
+`tests/data/jfk.wav`.
+
+- **The spectrogram** grows a frame at a time, each as soon as the 400
+  samples it reads are in. The reflection the whole clip's frames read at
+  either end is silence, the padding's, which is what a stream reads past its
+  samples, so the frames are the same to the bit.
+- **The audio tower** runs a chunk of 32 frames, eight tokens, at a time,
+  against a cache of each layer's keys and values for the 750 frames before
+  it: its attention is causal over a 750-frame window, and its convolutions
+  read only frames before theirs, so a frame depends on nothing after it. A
+  chunk still coming in is encoded again each time more of it is, the same
+  shape each time, and goes into the cache once it is whole.
+- **The decoder** runs the prompt once its 39 positions of audio are in, then
+  one captured step for each token the tower finishes. It starts at 1024
+  positions, about 80 s, and doubles when a stream outgrows it, capturing
+  its step again over the moved buffers.
+- **The session** runs the model on a blocking thread holding the engine. The
+  audio that queues while it works is taken all at once next time, so a slow
+  pass takes a bigger step rather than falling behind.
+
+`tests/realtime_e2e.rs` drives a session as the daemon does, sending 80 ms
+of audio every 80 ms. Measured with another process using the card, which
+also slowed the one-shot transcriptions it is compared with:
+
+| clip | first preview | `stop` to `done` | one-shot |
+|---|---|---|---|
+| 11 s | 1.2 s in | 380–460 ms | 2.4–3.0 s |
+| 33 s | 1.2 s in | 370–400 ms | 7.4 s |
+
+Each word showed up 0.5–1 s after it was spoken, and every transcript
+matched the one-shot's word for word.
