@@ -77,10 +77,21 @@ jobs:
             }
 
           # Vulkan: no SDK needed to build, the loader is found at runtime.
-          # x86_64 only, until there is an ARM runner to test it on.
           - {
               os: ubuntu-22.04,
               target: x86_64-unknown-linux-gnu,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+            }
+
+          # ARM Linux, built natively on GitHub's 22.04 ARM runner for the
+          # same glibc as the x86_64 builds: Vulkan, for the ARM boards and
+          # laptops whose GPU has a Vulkan driver (Mesa's Panfrost, Turnip and
+          # Asahi, among others). No CUDA or ROCm on ARM here.
+          - {
+              os: ubuntu-22.04-arm,
+              target: aarch64-unknown-linux-gnu,
               suffix: vulkan,
               features: vulkan,
               image: "",
