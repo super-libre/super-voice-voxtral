@@ -92,6 +92,13 @@
     target = "aarch64-apple-darwin"
     accel = "metal"
 
+# Windows. No CUDA or ROCm build for it yet: a GPU runs the Vulkan one.
+[[assets.subprocess]]
+    file = "voxtral-x86_64-pc-windows-msvc-vulkan.tar.gz"
+    target = "x86_64-pc-windows-msvc"
+    accel = "vulkan"
+    vulkan_api = "1.2"
+
 [[models]]
     name = "voxtral-mini-3b-2507"
     # The user's dictation context. Voxtral's transcription prompt has no place
