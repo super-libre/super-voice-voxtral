@@ -185,10 +185,7 @@ pub fn select_device(requested: Option<&str>) -> (Device, &'static str) {
         not(feature = "vulkan"),
         not(feature = "flex")
     ))]
-    (
-        Device::metal(burn::prelude::DeviceKind::DefaultDevice),
-        "metal",
-    )
+    (Device::metal(), "metal")
 }
 
 /// The dtype the weights are cast to: f16 on every accelerator, and f32 on a
