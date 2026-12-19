@@ -12,10 +12,12 @@
     # renamed, which GitHub redirects.
     source = "github.com/jorge-menjivar/super-stt-voxtral"
     name = "Voxtral"
-    version = "0.2.1"
+    version = "0.3.0"
     kind = "subprocess"
     entrypoint = "super-voice-backend-voxtral"
-    contract = "v4"
+    # v5: Voxtral Mini 4B Realtime serves realtime sessions. Super Voice
+    # 0.4.0 is the first daemon to read it.
+    contract = "v5"
     # Super STT releases refuse any other product, and Super Voice reads this
     # one as its own.
     product = "super-stt"
@@ -24,6 +26,11 @@
 
 [network]
     allowed_hosts = []
+
+# The backend serves realtime sessions, `GET /v1/transcribe/realtime`, for
+# the models that declare `realtime`.
+[capabilities]
+    websocket = true
 
 [[assets.subprocess]]
     file = "voxtral-x86_64-unknown-linux-gnu-cuda12.tar.gz"
@@ -89,38 +96,99 @@
     primary_language = "en"
     supported_languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
     supported_devices = ["gpu"]
-    estimated_vram_bytes = 12884901888
+    # Measured from the GGUF files on an AMD BC-250 (Vulkan): 4.6 GB idle and
+    # a 4.9 GB peak while transcribing, 6.6 GB on a first load that compiles
+    # and tunes the kernels. 7 GiB covers that peak with some room and still
+    # fits an 8 GB card.
+    estimated_vram_bytes = 7516192768
     processing_interval_ms = 2000
     prepare_files = ["models/voxtral-mini-3b-2507/config.json", "models/voxtral-mini-3b-2507/tekken.json"]
+    # The weights as published GGUF files, 3.8 GB in place of 9.4 GB of
+    # safetensors: bartowski's Q4_K_M of the decoder (llama.cpp's Q4_K_M mix,
+    # made with an importance matrix) and its bf16 `mmproj`, the encoder and
+    # projector unquantized. Their blocks go to the GPU as the file has them
+    # (`src/voxtral/gguf.rs`). The config and tokenizer are Mistral's.
     files = [
-        { url = "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/main/config.json", destination = "models/voxtral-mini-3b-2507/config.json" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/main/tekken.json", destination = "models/voxtral-mini-3b-2507/tekken.json" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/main/model-00001-of-00002.safetensors", destination = "models/voxtral-mini-3b-2507/model-00001-of-00002.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/main/model-00002-of-00002.safetensors", destination = "models/voxtral-mini-3b-2507/model-00002-of-00002.safetensors" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/3060fe34b35ba5d44202ce9ff3c097642914f8f3/config.json", destination = "models/voxtral-mini-3b-2507/config.json", sha256 = "368124c9a9171b3a6c0cdb35cd7fedeff465eefecf315e2a621684bbed7dcd7e" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/3060fe34b35ba5d44202ce9ff3c097642914f8f3/tekken.json", destination = "models/voxtral-mini-3b-2507/tekken.json", sha256 = "4aaf3836c2a5332f029ce85a7a62255c966f47b6797ef81dedd0ade9c862e4a8" },
+        { url = "https://huggingface.co/bartowski/mistralai_Voxtral-Mini-3B-2507-GGUF/resolve/1d0032d997b7f72804d356fc790486e6d697cea5/mistralai_Voxtral-Mini-3B-2507-Q4_K_M.gguf", destination = "models/voxtral-mini-3b-2507/mistralai_Voxtral-Mini-3B-2507-Q4_K_M.gguf", sha256 = "90779f6ff9960dde697c41ec03ef01af9324bc05dcca99a3673b9d6b72311fd0" },
+        { url = "https://huggingface.co/bartowski/mistralai_Voxtral-Mini-3B-2507-GGUF/resolve/1d0032d997b7f72804d356fc790486e6d697cea5/mmproj-mistralai_Voxtral-Mini-3B-2507-bf16.gguf", destination = "models/voxtral-mini-3b-2507/mmproj-mistralai_Voxtral-Mini-3B-2507-bf16.gguf", sha256 = "38222f144e17d73bafe87b4936e938a6cca867a5b4577548a68b728104c53a2f" },
     ]
+
+    # Per-word confidence (`options.words`): each word scored by its least
+    # likely token (`<weights>.token_min`: `gguf-q4km` for a published
+    # GGUF's blocks, `q4km` for blocks made from safetensors), and its
+    # alternatives the likeliest other tokens where the word
+    # began. No calibration curve yet, so the daemon passes the raw scores on.
+    [models.word_confidence]
+        reports = "alternatives"
 
 [[models]]
     name = "voxtral-small-24b-2507"
+    # The user's dictation context, applied as Voxtral Mini's is: its
+    # vocabulary corrects the transcript, and the prompt is sent and not read.
     accepts_context = true
     multilingual = true
     primary_language = "en"
     supported_languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
     supported_devices = ["gpu"]
+    # VRAM_PLACEHOLDER
     estimated_vram_bytes = 55834574848
     processing_interval_ms = 2000
     prepare_files = ["models/voxtral-small-24b-2507/config.json", "models/voxtral-small-24b-2507/tekken.json"]
+    # The weights as published GGUF files, 15.7 GB in place of 48.5 GB of
+    # safetensors: bartowski's Q4_K_M of the decoder (llama.cpp's Q4_K_M mix,
+    # made with an importance matrix) and its bf16 `mmproj`, the encoder and
+    # projector unquantized. Their blocks go to the GPU as the file has them
+    # (`src/voxtral/gguf.rs`). The config and tokenizer are Mistral's.
     files = [
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/config.json", destination = "models/voxtral-small-24b-2507/config.json" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/tekken.json", destination = "models/voxtral-small-24b-2507/tekken.json" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00001-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00001-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00002-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00002-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00003-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00003-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00004-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00004-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00005-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00005-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00006-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00006-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00007-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00007-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00008-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00008-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00009-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00009-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00010-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00010-of-00011.safetensors" },
-        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/main/model-00011-of-00011.safetensors", destination = "models/voxtral-small-24b-2507/model-00011-of-00011.safetensors" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/da5b42409f279fdd92febee0511a6c32828569c1/config.json", destination = "models/voxtral-small-24b-2507/config.json", sha256 = "fcef38958b7d3063034518a14613a60511547e939f8f58fa107dad595483737c" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Small-24B-2507/resolve/da5b42409f279fdd92febee0511a6c32828569c1/tekken.json", destination = "models/voxtral-small-24b-2507/tekken.json", sha256 = "4aaf3836c2a5332f029ce85a7a62255c966f47b6797ef81dedd0ade9c862e4a8" },
+        { url = "https://huggingface.co/bartowski/mistralai_Voxtral-Small-24B-2507-GGUF/resolve/c596289d4e0370c44a65cb4add1da125dd0a2342/mistralai_Voxtral-Small-24B-2507-Q4_K_M.gguf", destination = "models/voxtral-small-24b-2507/mistralai_Voxtral-Small-24B-2507-Q4_K_M.gguf", sha256 = "40f8b22205223a1078f6e6fce344185e966916efbcb0bed54429a549d82a72f3" },
+        { url = "https://huggingface.co/bartowski/mistralai_Voxtral-Small-24B-2507-GGUF/resolve/c596289d4e0370c44a65cb4add1da125dd0a2342/mmproj-mistralai_Voxtral-Small-24B-2507-bf16.gguf", destination = "models/voxtral-small-24b-2507/mmproj-mistralai_Voxtral-Small-24B-2507-bf16.gguf", sha256 = "ded6ac855e722ed29b81286bbead477edbbfad3aba06e558c9261b699471d113" },
     ]
+
+    # Per-word confidence (`options.words`): each word scored by its least
+    # likely token (`<weights>.token_min`: `gguf-q4km` for a published
+    # GGUF's blocks, `q4km` for blocks made from safetensors), and its
+    # alternatives the likeliest other tokens where the word
+    # began. No calibration curve yet, so the daemon passes the raw scores on.
+    [models.word_confidence]
+        reports = "alternatives"
+
+[[models]]
+    name = "voxtral-mini-4b-realtime-2602"
+    # Mistral's streaming model. The daemon streams a take to it as it
+    # records, and it writes each word about half a second after it is said;
+    # `POST /v1/transcribe` serves it too, over the whole clip, which is what
+    # the daemon falls back to. It takes no language: it writes in the one it
+    # hears, so a requested language is accepted and not read. The context
+    # is applied as Voxtral Mini's is: its prompt has no place for it.
+    realtime = true
+    accepts_context = true
+    multilingual = true
+    primary_language = "en"
+    supported_languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it", "ar", "ru", "zh", "ja", "ko"]
+    supported_devices = ["gpu"]
+    # Measured from the GGUF files on an AMD BC-250 (Vulkan): 5.0 GB idle after
+    # a load, 6.6 GB peak on a first load that compiles and tunes the kernels,
+    # 5.1 GB with the kernels cached. 7 GiB covers that peak with some room and
+    # still fits an 8 GB card.
+    estimated_vram_bytes = 7516192768
+    processing_interval_ms = 2000
+    prepare_files = ["models/voxtral-mini-4b-realtime-2602/config.json", "models/voxtral-mini-4b-realtime-2602/tekken.json"]
+    # The weights as published GGUF files, 4.1 GB in place of 8.9 GB:
+    # mradermacher's Q4_K_M of the decoder (llama.cpp's Q4_K_M mix, the head
+    # tied to a Q6_K embedding) and ggml-org's BF16 `mmproj`, the encoder and
+    # projector unquantized. The config and tokenizer are Mistral's.
+    files = [
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602/resolve/8160ae27f7475eb76809dc4ac296817a05fc60e8/config.json", destination = "models/voxtral-mini-4b-realtime-2602/config.json", sha256 = "96582f5809ad179531d47f9f89d76c696058fbdeff608d6611dcb7e076ea7e93" },
+        { url = "https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602/resolve/8160ae27f7475eb76809dc4ac296817a05fc60e8/tekken.json", destination = "models/voxtral-mini-4b-realtime-2602/tekken.json", sha256 = "8434af1d39eba99f0ef46cf1450bf1a63fa941a26933a1ef5dbbf4adf0d00e44" },
+        { url = "https://huggingface.co/mradermacher/Voxtral-Mini-4B-Realtime-2602-GGUF/resolve/912d0b24fde90ee3c24d977ab6bb4b461d65b710/Voxtral-Mini-4B-Realtime-2602.Q4_K_M.gguf", destination = "models/voxtral-mini-4b-realtime-2602/Voxtral-Mini-4B-Realtime-2602.Q4_K_M.gguf", sha256 = "16117646b0c6659ad986018497ed2b53540478e8f61656603c5f3c93f76d9c22" },
+        { url = "https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF/resolve/0b0f7ac97a2bc290053ec2339b70227c59ae6386/mmproj-Voxtral-Mini-4B-Realtime-2602-BF16.gguf", destination = "models/voxtral-mini-4b-realtime-2602/mmproj-Voxtral-Mini-4B-Realtime-2602-BF16.gguf", sha256 = "97520f6b498c9b6fe0963a31ed162845dede1cd0232d6cab139724f556c8abfe" },
+    ]
+
+    # Per-word confidence, as Voxtral Mini's: `options.words` on a transcribe
+    # request, or `words` on a session's `start` frame for its `done` frame.
+    [models.word_confidence]
+        reports = "alternatives"

@@ -27,8 +27,10 @@
 //! in f16 — and adds its distance from the f32 reference to every row. A port
 //! drifting further than that is doing something candle does not.
 //!
-//! The features are compared on their own first; the model is then fed
-//! candle's, so the comparison starts from identical input. From there each
+//! The features are compared on their own first, cut into chunks as candle
+//! cuts them ([`audio::Chunking::Padded`]: two chunks for a clip under 30
+//! seconds, where the engine by default gives one); the model is then fed candle's,
+//! so the comparison starts from identical input. From there each
 //! layer reads the port's own output of the layer before, so the error at a
 //! layer is what it adds plus everything carried in — the table shows how it
 //! grows with depth. The decoding steps are teacher-forced with candle's
@@ -46,16 +48,16 @@ use crate::voxtral::model::{Taps, Voxtral};
 
 /// How far one tensor is from another.
 #[derive(Debug, Clone, Copy)]
-struct Diff {
-    max_abs: f64,
+pub(crate) struct Diff {
+    pub max_abs: f64,
     /// `‖ours − theirs‖ / ‖theirs‖`.
-    rel_l2: f64,
-    cosine: f64,
+    pub rel_l2: f64,
+    pub cosine: f64,
     /// `max |theirs|`, for reading `max_abs` against.
-    scale: f64,
+    pub scale: f64,
 }
 
-fn diff(ours: &[f32], theirs: &[f32]) -> Diff {
+pub(crate) fn diff(ours: &[f32], theirs: &[f32]) -> Diff {
     assert_eq!(ours.len(), theirs.len());
     let (mut max_abs, mut sq_err, mut sq_ref, mut sq_ours, mut dot, mut scale) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
@@ -76,7 +78,7 @@ fn diff(ours: &[f32], theirs: &[f32]) -> Diff {
     }
 }
 
-fn f32s(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
+pub(crate) fn f32s(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
     let view = st.tensor(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(view.dtype(), Dtype::F32, "{name} is not f32");
     let values = view
@@ -89,7 +91,7 @@ fn f32s(st: &SafeTensors<'_>, name: &str) -> (Vec<usize>, Vec<f32>) {
     (view.shape().to_vec(), values)
 }
 
-fn u32s(st: &SafeTensors<'_>, name: &str) -> Vec<u32> {
+pub(crate) fn u32s(st: &SafeTensors<'_>, name: &str) -> Vec<u32> {
     let view = st.tensor(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(view.dtype(), Dtype::U32, "{name} is not u32");
     view.data()
@@ -122,7 +124,11 @@ fn layers_match_candle() {
         Ok("f32") | Err(_) => DType::F32,
         Ok(other) => panic!("SUPER_VOICE_PARITY_DTYPE takes f32, bf16 or f16, not {other}"),
     };
-    let strict = dtype == DType::F32;
+    // `VOXTRAL_WEIGHTS` picks the decoder's weights, dense or blocks. Blocks
+    // are not held to candle: the table is the measurement.
+    let precision = crate::voxtral::Precision::from_env().expect("VOXTRAL_WEIGHTS");
+    let blocks = precision.any_blocks();
+    let strict = dtype == DType::F32 && !blocks;
     let bytes = std::fs::read(&reference).expect("reading the candle dump");
     let st = SafeTensors::deserialize(&bytes).expect("parsing the candle dump");
     let baseline_bytes = std::env::var_os("SUPER_VOICE_PARITY_BASELINE")
@@ -131,9 +137,16 @@ fn layers_match_candle() {
         .as_deref()
         .map(|bytes| SafeTensors::deserialize(bytes).expect("parsing the baseline dump"));
 
-    // The features, from the same samples candle was given.
+    // The features, from the same samples candle was given, framed and cut
+    // as candle does: whisper.cpp's frames and its extra half chunk (the
+    // padded chunking), whatever `VOXTRAL_MEL` and `VOXTRAL_CHUNKING` say.
     let (_, samples) = f32s(&st, "audio");
-    let ours = audio::extract_features(&samples, &audio::mel_filters());
+    let ours = audio::extract_features_with(
+        &samples,
+        &audio::mel_filters(),
+        audio::Chunking::Padded,
+        audio::Framing::WhisperCpp,
+    );
     let (mel_shape, mel) = f32s(&st, "mel");
     assert_eq!(ours.chunks, mel_shape[0], "chunk count");
     let features = diff(&ours.data, &mel);
@@ -163,8 +176,8 @@ fn layers_match_candle() {
     let (device, device_name) = select_device(None);
     let started = std::time::Instant::now();
     let read = std::sync::Arc::default();
-    let model =
-        Voxtral::load(&config, &shards, dtype, &device, &read).expect("loading the weights");
+    let model = Voxtral::load(&config, &shards, dtype, &device, &read, precision, None)
+        .expect("loading the weights");
     eprintln!(
         "loaded on {device_name} in {dtype:?} in {:.1?}",
         started.elapsed()
@@ -235,6 +248,13 @@ fn layers_match_candle() {
         + 1
         + tokens.len();
     assert_eq!(compared, expected, "a tap is missing from one side");
+    if blocks {
+        eprintln!(
+            "{} weights: the tokens are not held to candle's",
+            precision.tag()
+        );
+        return;
+    }
     assert_eq!(ours, tokens, "greedy decoding diverged from candle's");
     if strict {
         assert!(

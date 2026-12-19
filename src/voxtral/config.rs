@@ -102,6 +102,14 @@ pub struct TextConfig {
     /// Only plain rotary positions are implemented; a checkpoint asking for a
     /// scaled variant is refused rather than run with the wrong positions.
     pub rope_scaling: Option<serde_json::Value>,
+    /// Positions a token attends back to, itself included, when attention is
+    /// limited to a sliding window.
+    pub sliding_window: Option<usize>,
+    /// The width of the time conditioning's bottleneck, in a decoder
+    /// conditioned on time (Voxtral Realtime's). Not a key of the Hugging
+    /// Face config, which hard-codes it.
+    #[serde(skip)]
+    pub ada_rms_norm_dim: Option<usize>,
 }
 
 impl Default for TextConfig {
@@ -121,6 +129,8 @@ impl Default for TextConfig {
             attention_bias: false,
             tie_word_embeddings: false,
             rope_scaling: None,
+            sliding_window: None,
+            ada_rms_norm_dim: None,
         }
     }
 }

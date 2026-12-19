@@ -64,8 +64,9 @@ impl EncoderAttention {
             scale: None,
             softcap: None,
             is_causal: false,
+            ..AttentionModuleOptions::default()
         };
-        let out = attention(q, k, v, None, None, options)
+        let out = attention(q, k, v, None, None, None, options)
             .swap_dims(1, 2)
             .reshape([batch, len, self.num_heads * self.head_dim]);
         self.out_proj.forward(out)
@@ -193,12 +194,21 @@ pub struct Projector {
 
 impl Projector {
     pub fn init(cfg: &VoxtralConfig, device: &Device) -> Self {
-        let fold = cfg.audio_config.intermediate_size;
-        let hidden = cfg.text_config.hidden_size;
+        Self::new(
+            cfg.audio_config.intermediate_size,
+            cfg.text_config.hidden_size,
+            cfg.projector_hidden_act,
+            device,
+        )
+    }
+
+    /// A projector from `fold` values, the encoder frames of one token side
+    /// by side, to `hidden`-wide decoder embeddings.
+    pub fn new(fold: usize, hidden: usize, act: Activation, device: &Device) -> Self {
         Self {
             linear_1: linear_config(fold, hidden).with_bias(false).init(device),
             linear_2: linear_config(hidden, hidden).with_bias(false).init(device),
-            act: cfg.projector_hidden_act,
+            act,
             fold,
         }
     }

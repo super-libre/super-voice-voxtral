@@ -48,13 +48,29 @@ build-metal *args:
     cargo build --release --locked --no-default-features --features metal {{ args }}
 
 # Build, then copy the binary to the entrypoint name `backend.toml` declares, so
-# this directory can be installed with the daemon's Import-from-dir path. Cargo
-# already names the artifact that, and the release workflow tarballs it under the
-# same name, so a local install and a published one stage the same bytes under
-# the same name. Usage: just stage [--no-default-features --features cuda]
+# this directory can be installed in Super Voice with "Install manually" > "Local
+# folder". Cargo already names the artifact that, and the release workflow
+# tarballs it under the same name, so a local install and a published one stage
+# the same bytes under the same name.
+#
+# `build.json` goes beside it and says which of the manifest's accelerators this
+# build has. Super Voice reads it when the directory is installed; without it, it
+# cannot tell, and keeps whichever accelerator was selected before. The staged
+# binary names its own accelerator, so the two cannot disagree. A CUDA build's
+# has no `cuda_major`, which the file may leave out: only the `cudarc` crate deep
+# in the build knows it. The old file goes first, so a stage that fails leaves none.
+# Usage: just stage [--no-default-features --features cuda]
 stage *args: (build-release args)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f build.json
     cp target/release/super-voice-backend-voxtral super-voice-backend-voxtral
-    @echo "staged super-voice-backend-voxtral — this directory is now installable with Import from dir"
+    accel="$(./super-voice-backend-voxtral --built-for)"
+    target="$(rustc --print host-tuple)"
+    : "${accel:?the staged binary named no accelerator}" "${target:?rustc named no host target}"
+    trap 'rm -f build.json' ERR
+    printf '{ "target": "%s", "accel": "%s" }\n' "$target" "$accel" > build.json
+    echo "staged super-voice-backend-voxtral ($accel) — install this directory in Super Voice with Install manually > Local folder"
 
 # Remove build output, the candle reference's included.
 clean:
@@ -116,6 +132,31 @@ parity dtype="f16" *args: parity-reference
     SUPER_VOICE_PARITY_DTYPE={{ dtype }} \
         cargo test --release --locked {{ args }} layers_match_candle -- --nocapture
 
+# Dump every layer of the Hugging Face Voxtral Realtime over the test clip on
+# the CPU, in f32, for `parity-realtime` to compare against. Needs a Python
+# with `transformers` 5.2 or later, `mistral-common`, `torch`, `soundfile` and
+# `safetensors` (`PYTHON`, `python3` by default), and the weights under
+# $SUPER_VOICE_BACKEND_DIR/models/voxtral-mini-4b-realtime-2602 with the
+# checkpoint's `processor_config.json` beside them. About four minutes and
+# 20 GB of RAM; a dump that already exists is kept.
+parity-realtime-reference:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${SUPER_VOICE_BACKEND_DIR:?set SUPER_VOICE_BACKEND_DIR to a directory holding models/voxtral-mini-4b-realtime-2602}"
+    mkdir -p "{{ parity_dir }}"
+    out="{{ parity_dir }}/realtime-f32.safetensors"
+    if [ -f "$out" ]; then echo "already present: $out"; exit 0; fi
+    "${PYTHON:-python3}" parity/voxtral_realtime_reference.py \
+        "$SUPER_VOICE_BACKEND_DIR/models/voxtral-mini-4b-realtime-2602" "{{ parity_clip }}" "$out" --dtype f32
+
+# Compare the Voxtral Realtime port against `transformers` layer by layer and
+# print the table. `dtype` is the port's, f16 by default.
+# Usage: just parity-realtime [f16|bf16|f32] [--no-default-features --features cuda]
+parity-realtime dtype="f16" *args: parity-realtime-reference
+    SUPER_VOICE_PARITY_REALTIME_REF="{{ parity_dir }}/realtime-f32.safetensors" \
+    SUPER_VOICE_PARITY_DTYPE={{ dtype }} \
+        cargo test --release --locked {{ args }} layers_match_transformers -- --nocapture
+
 # Measure code coverage (requires cargo-llvm-cov). --remap-path-prefix keeps the
 # report paths relative (src/...), and tests/ is excluded so only product code
 # is counted. Usage: just coverage [--html]
@@ -123,8 +164,8 @@ coverage *args:
     cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' {{ args }}
 
 # Coverage for CI: write lcov.info and print a summary.
-coverage-lcov:
-    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info
+coverage-lcov *args:
+    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info {{ args }}
     cargo llvm-cov report --summary-only --ignore-filename-regex 'tests/'
 
 # Full local CI gate: format, lint, build, test

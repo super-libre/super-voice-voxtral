@@ -50,6 +50,15 @@ impl Backend {
 
     /// [`Self::spawn`], as `daemon` would start it.
     pub async fn spawn_by(daemon: Daemon, backend_dir: &Path) -> Backend {
+        Self::spawn_with(daemon, backend_dir, None).await
+    }
+
+    /// [`Self::spawn_by`], keeping its kernels in `cache_dir`.
+    pub async fn spawn_with(
+        daemon: Daemon,
+        backend_dir: &Path,
+        cache_dir: Option<&Path>,
+    ) -> Backend {
         let idx = SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
         let socket =
             std::env::temp_dir().join(format!("voxtral-test-{}-{idx}.sock", std::process::id()));
@@ -60,6 +69,9 @@ impl Backend {
             for spelling in [Daemon::SuperVoice, Daemon::SuperStt] {
                 command.env_remove(spelling.var(name));
             }
+        }
+        if let Some(cache_dir) = cache_dir {
+            command.env(daemon.var("CACHE_DIR"), cache_dir);
         }
         let child = command
             .env(daemon.var("SOCKET"), &socket)
@@ -124,6 +136,11 @@ impl Backend {
             .to_bytes()
             .to_vec();
         Ok((status, bytes))
+    }
+
+    /// The socket the backend serves on.
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
 
     pub async fn status(&self) -> Value {

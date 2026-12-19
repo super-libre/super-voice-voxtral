@@ -16,10 +16,13 @@
 
 mod inference;
 mod progress;
+mod session;
 mod vocabulary;
 mod voxtral;
+mod words;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context;
@@ -40,7 +43,11 @@ use progress::Report;
 
 /// The models `backend.toml` declares, the only names a load or a prepare
 /// accepts.
-const MODELS: [&str; 2] = ["voxtral-mini-3b-2507", "voxtral-small-24b-2507"];
+const MODELS: [&str; 3] = [
+    "voxtral-mini-3b-2507",
+    "voxtral-small-24b-2507",
+    "voxtral-mini-4b-realtime-2602",
+];
 
 #[derive(Clone, Copy)]
 enum LoadState {
@@ -94,6 +101,8 @@ struct AppState {
     /// The prepare in flight, which a load waits for before it maps any
     /// weights.
     prepare: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Whether a realtime session is open; there is one at a time.
+    session: AtomicBool,
 }
 
 /// Names the Unix socket to bind.
@@ -115,8 +124,29 @@ fn backend_var(name: &str) -> Option<std::ffi::OsString> {
     })
 }
 
+fn main() -> anyhow::Result<()> {
+    // CubeCL keeps the machine code of every kernel in its own cache, so the
+    // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
+    // A value the environment already sets wins.
+    if cfg!(feature = "cuda") && std::env::var_os("CUDA_CACHE_DISABLE").is_none() {
+        // Safety: no other thread exists yet; the runtime starts in `run`.
+        unsafe { std::env::set_var("CUDA_CACHE_DISABLE", "1") };
+    }
+    run()
+}
+
+/// The backend itself, on Tokio's runtime.
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        println!("{}", inference::BUILT_FOR);
+        return Ok(());
+    }
+
     // CubeCL's ROCm compiler logs its whole IR after every pass at `info`,
     // and the daemon runs backends at `info`. So it starts at `warn`, which
     // `RUST_LOG` can still raise by naming it.
@@ -148,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
         status: Mutex::new(Status::default()),
         engine: Mutex::new(None),
         prepare: Mutex::new(None),
+        session: AtomicBool::new(false),
     });
 
     let app = router(state);
@@ -167,6 +198,7 @@ async fn main() -> anyhow::Result<()> {
             let svc = TowerToHyperService::new(app);
             if let Err(e) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, svc)
+                .with_upgrades()
                 .await
             {
                 log::debug!("connection ended: {e}");
@@ -184,6 +216,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/prepare", post(prepare))
         .route("/v1/load", post(load))
         .route("/v1/transcribe", post(transcribe))
+        .route("/v1/transcribe/realtime", get(session::realtime))
         .route("/v1/cancel", post(cancel))
         // Audio payloads (f32 arrays as JSON) easily exceed the 2 MB default.
         .layer(DefaultBodyLimit::disable())
@@ -412,6 +445,17 @@ struct TranscribeReq {
     sample_rate: Option<u32>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    options: TranscribeOptions,
+}
+
+/// A request's `options`, of which this backend reads `words`: whether to
+/// send per-word confidence, `"none"` (the default), `"scores"` or
+/// `"alternatives"`.
+#[derive(Deserialize, Default)]
+struct TranscribeOptions {
+    #[serde(default)]
+    words: Option<String>,
 }
 
 /// `POST /v1/transcribe`. The transcript is spelled by the vocabulary of the
@@ -440,6 +484,7 @@ async fn transcribe(
     let sample_rate = req.sample_rate.unwrap_or(16000);
     let audio = req.audio_data;
     let language = req.language;
+    let words = words::WordsMode::parse(req.options.words.as_deref());
     let s2 = Arc::clone(&s);
     // The reply goes out before the engine hands its working memory back, which
     // the caller has no reason to wait for. The lock is held until that is done,
@@ -453,7 +498,10 @@ async fn transcribe(
         };
         // Released whether or not the transcription failed: a failed request's
         // memory is just as dead.
-        let _ = reply.send(engine.transcribe(&audio, sample_rate, language.as_deref()));
+        let result = engine
+            .transcribe_with(&audio, sample_rate, language.as_deref(), words)
+            .map(|transcript| (transcript, engine.scorer().to_string()));
+        let _ = reply.send(result);
         engine.release_memory();
     });
     let result = match replied.await {
@@ -465,10 +513,20 @@ async fn transcribe(
             .map(|()| Err(anyhow::anyhow!("the transcription ended without a reply"))),
     };
     match result {
-        Ok(Ok(text)) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "transcription": vocabulary.spell(&text) })),
-        ),
+        Ok(Ok((transcript, scorer))) => {
+            let (text, edits) = vocabulary.spell_tracked(&transcript.text);
+            let mut body = json!({ "status": "success", "transcription": text });
+            // Words follow the spelling, the last edit of the text.
+            let list = transcript
+                .scored
+                .map(|traced| traced.after_replacements(&text, &edits))
+                .and_then(|traced| traced.words(words == words::WordsMode::Alternatives));
+            if let Some(list) = list {
+                body["scorer"] = json!(scorer);
+                body["words"] = json!(list);
+            }
+            (StatusCode::OK, Json(body))
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(
@@ -505,6 +563,7 @@ mod tests {
             status: Mutex::new(Status::default()),
             engine: Mutex::new(None),
             prepare: Mutex::new(None),
+            session: AtomicBool::new(false),
         })
     }
 

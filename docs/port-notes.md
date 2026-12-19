@@ -60,6 +60,114 @@ The backend runs in f16 on every accelerator (`inference::model_dtype`).
   and about 12 µs, the memory-bandwidth limit, with a column-major one, on an
   RTX 3090.
 
+## 4-bit decoder
+
+The text decoder's projections are kept as llama.cpp Q4_K and Q6_K blocks by
+default (`VOXTRAL_WEIGHTS`, see `voxtral::Precision`). The audio encoder and
+the projector stay dense, and so do the embedding, the norms and every
+weight on a device burn-kquant has no kernels for.
+
+- **Placement:** Q4_K_M, as llama.cpp places it. Q6_K goes to the value and
+  down projections of the first and last eighth of the layers and of every
+  third layer between. The head is Q6_K and the rest Q4_K. `VOXTRAL_WEIGHTS`
+  also takes `dense`, a mix name for the decoder (`q4km+` puts Q6_K on every
+  attention and down projection), or `decoder=…,head=…`.
+- **Made at load:** the blocks are quantized from the checkpoint's bf16 on
+  every core with burn-kquant's `loader` feature, then kept in a cache file
+  beside the kernel cache (`<model>-<hash>.blocks`), so only the first load
+  quantizes. The store skips the tensors that became blocks.
+- **The step:** a decoding step is a few launches a layer:
+  - one `rms_norm`;
+  - one matvec over the fused query, key and value blocks when they are of
+    one kind, or else over query and key fused and value apart;
+  - one `rotary_encoding` over the query and key heads;
+  - attention over the cache with the step's own key and value appended;
+  - the output matvec;
+  - a fused gate and up matvec, and a gated down matvec.
+
+  Mistral has no query and key norm, so Qwen3's fused `norm_rope` does not
+  apply.
+- **Prefill** multiplies its rows by the blocks with `burn_kquant::matmul`,
+  cubek's product by k-quant blocks, which decodes them a stage at a time
+  beside the activations. `VOXTRAL_PREFILL=unpack` dequantizes each block
+  matrix and multiplies densely instead, as before.
+- **Captured, pipelined decode** (`src/voxtral/decode.rs`), shared with
+  Voxtral Realtime:
+  - The cache is sized up front (`RESERVED_POSITIONS`).
+  - There is one graph per depth, the depths being powers of two from 256.
+  - Each step is queued before the host has read the step before it, which
+    feeds the next step its token on the device.
+  - The cache lives on in the engine between requests. The graphs are made
+    per request, because they are not `Send`.
+
+Measurements against the dense build: `voxtral-port-results/results.md` in
+the stack patches.
+
+## GGUF weights
+
+Voxtral Mini 3B and Mini 4B Realtime download published llama.cpp GGUF
+files (`backend.toml`), and `src/voxtral/gguf.rs` loads them with
+burn-kquant's `gguf` reader. A model directory holding any `.gguf` file is
+read as GGUF; one with only safetensors still loads as before, with the
+blocks made at load.
+
+- **Files:** the text model as a `Q4_K_M` file and the audio tower with its
+  projector as the `mmproj` beside it, in bf16. Mini 3B's are bartowski's
+  (made with an importance matrix), Realtime's mradermacher's text file and
+  ggml-org's `mmproj`. The config and the tokenizer are still Mistral's.
+- **Blocks as the file has them:** every `Q4_K`/`Q6_K` matrix the decoder
+  asks for goes to the GPU repacked, not requantized, and there is no block
+  cache. llama.cpp's `Q4_K_M` mix is the one `q4km` makes, so the kernels
+  and the fused projections are the same; the load logs any matrix placed
+  otherwise. `VOXTRAL_WEIGHTS` names no other mix here: `dense` dequantizes
+  the blocks, anything else is the file's placement.
+- **Query and key rows:** llama.cpp's converter interleaves each head's two
+  halves of the decoder's query and key rows, and of Realtime's encoder's
+  query and key weights and query bias, for its own RoPE. The load puts them
+  back in rotate-half order on the file's bytes: whole rows move, and a
+  k-quant row is whole blocks. Mini 3B's Whisper encoder has no rotary
+  positions and is read as stored.
+- **Dense tensors:** the rest is dequantized into the compute type as it is
+  applied, under the checkpoint's names: the token embedding (`Q4_K` in Mini
+  3B's file, `Q6_K` in Realtime's, tied to its head), Realtime's
+  `ada_rms_norm` (`Q4_K` and `Q5_0`), the norms, and the whole `mmproj`.
+  Convolution biases come as `[n, 1]` and are flattened.
+- **Scorer id:** `gguf-q4km.token_min`. The blocks are the file's quantizer's,
+  with an importance matrix for Mini 3B, so the scores need their own
+  calibration curve.
+- **CPU check:** the `flex` feature builds Burn's CPU backend, every weight
+  dense, to check a file's weights where no GPU is free. It is not shipped.
+
+## Word confidence
+
+`options.words` (`"scores"` or `"alternatives"`) on `POST /v1/transcribe`,
+or `words` on a realtime session's `start` frame, adds `scorer` and `words` to
+the response or the `done` frame, as the confidence contract draft lays out.
+
+- **Score:** a word's score is the probability of its least likely token
+  (`token_min`), punctuation-only tokens left out.
+- **Computed on the device:** each step computes its choice's probability
+  from the logits it already has, as `1 / Σ exp(logit − max)`, in f32. With
+  alternatives, it also takes `topk(4)` and their probabilities. The step
+  writes these into small buffers by position, read once at the end. The
+  vocabulary's logits are never read back.
+- **Off by default:** a request that asks for no words captures the plain
+  step and pays nothing.
+- **Scorer id:** `q4km.token_min` for the default 4-bit build and
+  `f16.token_min` for the dense one. A 4-bit softmax is not the dense one,
+  so each needs its own calibration curve.
+- **Tracing words through the text's edits:** each character of the decoded
+  text is traced to the tokens that wrote it, through the clean-up (which
+  only deletes) and the vocabulary's respelling (`Vocabulary::spell_tracked`
+  reports its replacements). A respelled run takes the minimum of the words
+  it merged.
+- **Alternatives:** the likeliest other tokens where the word's first word
+  token was chosen. They are often word pieces, not whole words, since no
+  extra decoding finishes them (`DESIGN.md` 5.9, option 1).
+- **Cost of alternatives:** Burn's `topk` sorts the whole 131,072-entry
+  vocabulary every step. The overhead measured on wukong is in `results.md`.
+  A cubek top-k routine would make it cheap.
+
 ## Kernel cache and load progress
 
 The warm-up's progress is measured in kernel-cache entries, against a
@@ -202,8 +310,160 @@ From Burn `1e9de733` (`qwen3-tts`) and CubeCL `46f7861b`
 - `post_process_transcription` is the candle backend's, verbatim.
 - `lang:en` encodes to `[9909, 1058, 1262]`, the ids the candle backend
   hard-coded. The whole prompt matches the one it built, id for id.
-- The log-mel features are bit-for-bit what the candle backend sent the model,
-  including the two choices that differ from the Hugging Face feature
-  extractor (see `voxtral::audio`).
+- Each log-mel frame is bit-for-bit what the candle backend computed,
+  including its framing and mirrored power, which differ from the Hugging
+  Face feature extractor (see `voxtral::audio`). The chunks are not: candle
+  appends whisper.cpp's extra half chunk of silence, which makes a clip under
+  30 seconds two chunks, 750 audio tokens. The port cuts whole 30-second
+  chunks, one for such a clip, as Hugging Face, mistral-common, vLLM and
+  llama.cpp do: `VOXTRAL_CHUNKING=fit`, the default. `VOXTRAL_CHUNKING=padded`
+  brings candle's two back (`candle` is still read as an alias); the
+  layer-by-layer parity test always uses them.
+- **One chunk, measured** (Mini 3B GGUF, AMD BC-250, 200 LibriSpeech
+  test-clean clips): time to first text 4.51 s → 1.70 s, the request 4.82 s
+  → 2.01 s (medians), and WER 2.45% → 2.50%, no significant difference
+  (McNemar p = 1.0). The model writes more transcripts all lower case and
+  without punctuation, though: 42 of the 200 clips, against 26 with two
+  chunks (no clip the other way). The normalized WER does not see it.
+- `VOXTRAL_MEL=hf` frames as Hugging Face's `WhisperFeatureExtractor` does
+  (centred, reflected, each bin's own power; checked against `transformers`
+  to 4e-5). whisper.cpp's frames sit 0.075 above them on average. With one
+  chunk it measured WER 2.28% on the same clips, not a significant
+  difference from either (p ≥ 0.29), and 47 plain transcripts. It is not the
+  default.
 - The candle port read `tie_word_embeddings` out of the `attention_bias` key;
   this port reads each from its own.
+
+## Voxtral Mini 4B Realtime
+
+Measured 2026-12-10 on the RTX 3090, CUDA, f16.
+
+### Parity
+
+`just parity-realtime` against `transformers` 5.15.1 in f32 on the CPU, over
+`tests/data/jfk.wav`:
+
+| | worst rel L2 |
+|---|---|
+| spectrogram | 4.6e-6 (max \|Δ\| 1.3e-4) |
+| audio tower layers | 3.7e-3 |
+| projected audio | 1.1e-3 |
+| decoder layers over the prompt | 2.7e-3 |
+| logits, 148 steps | 1.0e-2 |
+
+The greedy tokens agree at all 148 steps, and the transcript is the
+reference's word for word.
+
+### Load and transcription
+
+Measured on an otherwise idle card, with the decoding step captured as a
+graph (see below):
+
+| | |
+|---|---|
+| prepare from an empty kernel cache | 145 s, peak 4.7 GiB |
+| load after it | 9.4 s, peak 9.7 GiB |
+| kernel-cache entries a prepare writes | 1344, and 6 more at the load after it |
+| idle after a load | 8.9 GiB |
+| 11 s clip | 1.7 s |
+| 33 s clip | 4.5–4.7 s |
+
+Before the capture, with each step run as plain operations and its token
+read back, the same clips took 3.3–3.6 s and 8.6–9.8 s.
+
+- **Why it is slower than Voxtral Mini.** It writes a token for every 80 ms
+  of audio, plus the 39 of the prompt's padding and 17 more of right padding:
+  148 decoding steps for the 11 s clip, where Voxtral Mini writes 27.
+- **A prepare that ran out of memory.** With other processes holding most of
+  the card, a prepare logged out-of-memory warnings and still reported
+  `prepared`, and the load after it failed its warm-up with the device out of
+  memory. The same run on a quieter card went through.
+
+### The decoding step
+
+`src/voxtral/realtime/bench.rs` times a step on a full-size model with every
+weight zero, which costs what the real one does. Set
+`SUPER_VOICE_BENCH_CONFIG` to the checkpoint's `config.json`; without it the
+tests there return at once. On the idle RTX 3090:
+
+| | per step |
+|---|---|
+| the 26 decoder layers, as plain operations | 12.9 ms, all of it spent queueing them |
+| the logits and their argmax | 1.0 ms |
+| a step, its token read back | 15.4 ms |
+| a step, its token kept on the device | 12.9 ms |
+| a step replayed from a captured graph | 9.3–9.7 ms |
+
+- **The host was the bottleneck.** Run as plain operations, a step is about
+  1,800 tensor operations, and each goes through Burn's fusion thread, which
+  plans it and hands its launches to the CUDA thread: a matmul costs 20–30 µs
+  of host time, a reduction about 16 µs. Sampled with gdb, the fusion thread
+  was busy in every sample and the main thread waited on it; the GPU, which
+  needs about 8 ms for a step's 6 GB of weights, waited on both.
+- **Captured.** The step is captured once per depth with
+  `burn::tensor::capture` and replayed, one driver call a step
+  (`src/voxtral/decode.rs`, shared with Voxtral Mini). On the synced stack
+  Burn writes nothing in place while it captures, so a captured step only
+  reads the cache: it attends over the cache plus its own key and value
+  (`AttentionCache` with appended keys) and returns them with its argmax.
+  The host stores them after the replay with an in-place `select_assign`,
+  together with the token, in a buffer of every token by position that it
+  reads once, after the last step. The model writes the end-of-sequence
+  token, if at all, at the end of the audio, so nothing is lost by not
+  stopping there; what follows it is dropped. Depths are powers of two from
+  256, so a capture covers every position up to its depth, and a stream
+  that outgrows one captures the next. `just parity-realtime` holds the
+  captured tokens to the reference's as well.
+- **Reading each token back** cost 2.5 ms a step: the read drains the queue
+  and the GPU idles until the next step is queued. An earlier measurement put
+  the device-side feedback slower, 5.8 s against 3.5 s for the 11 s clip, but
+  it was taken while another process kept the card busy, and does not hold.
+- **Autotuning on a busy card.** The tuned kernels are cached. A cache filled
+  while another process kept the card at 100% made the captured step take
+  18.5 ms, against 9.3 ms with a cache tuned on the idle card: the tuning had
+  timed its candidates under contention and kept slow ones. The cache keeps
+  them until it is cleared.
+- **Vulkan** has no graphs, so a replay runs the step as plain operations; it
+  still keeps the token on the device. 109 steps took 1.2 s there, about
+  11 ms a step.
+
+### Realtime sessions
+
+`GET /v1/transcribe/realtime` (contract v5) streams a take to the model as
+the daemon records it; `src/session.rs` serves it, and
+`src/voxtral/realtime/stream.rs` transcribes it. The stream is padded as an
+offline clip is, silence on the left from the start and on the right at
+`stop`, and it writes the tokens the whole clip does: the gated test there
+holds a stream pushed in pieces of 333, 1280 and 4000 samples, with a decoder
+that grows twice on the way, to the whole clip's tokens, all 148 of them for
+`tests/data/jfk.wav`.
+
+- **The spectrogram** grows a frame at a time, each as soon as the 400
+  samples it reads are in. The reflection the whole clip's frames read at
+  either end is silence, the padding's, which is what a stream reads past its
+  samples, so the frames are the same to the bit.
+- **The audio tower** runs a chunk of 32 frames, eight tokens, at a time,
+  against a cache of each layer's keys and values for the 750 frames before
+  it: its attention is causal over a 750-frame window, and its convolutions
+  read only frames before theirs, so a frame depends on nothing after it. A
+  chunk still coming in is encoded again each time more of it is, the same
+  shape each time, and goes into the cache once it is whole.
+- **The decoder** runs the prompt once its 39 positions of audio are in, then
+  one captured step for each token the tower finishes. It starts at 1024
+  positions, about 80 s, and doubles when a stream outgrows it, capturing
+  its step again over the moved buffers.
+- **The session** runs the model on a blocking thread holding the engine. The
+  audio that queues while it works is taken all at once next time, so a slow
+  pass takes a bigger step rather than falling behind.
+
+`tests/realtime_e2e.rs` drives a session as the daemon does, sending 80 ms
+of audio every 80 ms. Measured with another process using the card, which
+also slowed the one-shot transcriptions it is compared with:
+
+| clip | first preview | `stop` to `done` | one-shot |
+|---|---|---|---|
+| 11 s | 1.2 s in | 380–460 ms | 2.4–3.0 s |
+| 33 s | 1.2 s in | 370–400 ms | 7.4 s |
+
+Each word showed up 0.5–1 s after it was spoken, and every transcript
+matched the one-shot's word for word.

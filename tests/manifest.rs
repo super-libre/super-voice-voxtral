@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The manifest against the release workflow's names.
+//! The manifest against the release workflow's names, and against what the
+//! binary says it was built for.
+
+use std::process::Command;
 
 /// Each `[[assets.subprocess]]` block's `key = "value"` and `key = number`
 /// lines, read without a TOML parser: the blocks are flat.
@@ -59,4 +62,45 @@ fn every_asset_is_named_for_its_build() {
             "the {target} {suffix} asset"
         );
     }
+}
+
+/// `--built-for` prints the accelerator this binary carries, spelled as the
+/// manifest spells it, and exits. `just stage` writes it into the `build.json`
+/// beside the binary, as that file's `accel`.
+/// The variables a daemon sets are absent, as they are under `just stage`.
+#[test]
+fn the_binary_names_the_accelerator_it_was_built_for() {
+    let expected = if cfg!(feature = "cuda") {
+        "cuda"
+    } else if cfg!(feature = "rocm") {
+        "rocm"
+    } else if cfg!(feature = "vulkan") {
+        "vulkan"
+    } else if cfg!(feature = "flex") {
+        "cpu"
+    } else {
+        "metal"
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_super-voice-backend-voxtral"))
+        .arg("--built-for")
+        .env_remove("SUPER_VOICE_BACKEND_SOCKET")
+        .env_remove("SUPER_STT_BACKEND_SOCKET")
+        .output()
+        .expect("run the backend");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("UTF-8"),
+        format!("{expected}\n")
+    );
+    // A CPU build checks weights where no GPU is free; no asset ships it.
+    if expected == "cpu" {
+        return;
+    }
+    assert!(
+        asset_blocks(include_str!("../backend.toml"))
+            .iter()
+            .flatten()
+            .any(|(key, value)| key == "accel" && value == expected),
+        "no asset in backend.toml has accel = {expected:?}"
+    );
 }
