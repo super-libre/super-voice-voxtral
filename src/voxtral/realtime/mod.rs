@@ -195,6 +195,34 @@ impl VoxtralRealtime {
         }
     }
 
+    pub fn config(&self) -> &RealtimeConfig {
+        &self.config
+    }
+
+    /// Compiles, tunes and runs a decoding step at every depth up to
+    /// `positions`, over a decoder conditioned on `delay_tokens` that holds
+    /// them, so that neither a long clip nor a long session pays for a
+    /// depth's first step: a clip's steps attend over the depths its own
+    /// length reaches, and a session's over those it has grown to. A step's
+    /// kernels are the same over any decoder that holds its depth.
+    pub fn warm_up_steps(&self, positions: usize, delay_tokens: usize) -> Result<(), String> {
+        let text = &self.config.text_config;
+        let lm = &self.model.language_model;
+        let mut state = TransformerState::new(text, positions, self.dtype, &self.device);
+        let t_cond = time_embedding(delay_tokens, text.hidden_size, self.dtype, &self.device);
+        lm.model.transformer.condition(&t_cond, &mut state);
+        let audio = Tensor::zeros([positions, text.hidden_size], (&self.device, self.dtype));
+        let mut decoder = Decoder::new(lm, state, audio, Scoring::Off, &self.device);
+        let first = crate::voxtral::decode::MIN_DEPTH;
+        decoder.start(&Tensor::zeros([text.vocab_size], &self.device), first - 2);
+        let mut depth = first;
+        while depth <= positions {
+            decoder.step(depth - 1);
+            depth *= 2;
+        }
+        decoder.read(depth / 2 - 1, 1).map(|_| ())
+    }
+
     /// Hand the device memory nothing holds any more back to the driver; see
     /// [`crate::voxtral::model::Voxtral::release_scratch`].
     pub fn release_scratch(&self) {
@@ -254,8 +282,6 @@ impl VoxtralRealtime {
     /// The steps replay a captured graph, see [`Self::decode_captured`],
     /// unless `forced` or the taps ask for what a graph cannot give: tokens
     /// of the caller's, and the logits of every step.
-    // The parity test decodes without scores.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn generate(
         &self,
         input_ids: &[u32],

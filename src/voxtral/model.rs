@@ -32,6 +32,51 @@ const EOS_TOKENS: [u32; 4] = [2, 128_001, 128_009, 128_256];
 /// [`crate::inference::MAX_NEW_TOKENS`] fit. A longer request grows it.
 pub const RESERVED_POSITIONS: usize = 2048;
 
+/// The most 30-second chunks the audio tower reads in one batch; see
+/// [`Voxtral::encode_audio`].
+pub const ENCODE_GROUP: usize = 4;
+
+/// The clips the warm-up transcribes, in 30-second chunks: the first clip of
+/// every set of shapes a clip of up to [`WARM_UP_MAX_CHUNKS`] chunks runs at.
+///
+/// CubeCL tunes an operation per bucket of its shape, each size rounded up
+/// to a power of two, and the shapes a clip runs at are the tower's group
+/// (one to [`ENCODE_GROUP`] chunks of 1500 frames, 375 tokens out) and the
+/// prompt (375 tokens a chunk and the few around them). One chunk, two and
+/// three each have buckets of their own; four and five share three's.
+/// `the_warm_up_covers_every_clip_it_claims` checks this.
+///
+/// Five as well, though it tunes no bucket three does not: a fused kernel's
+/// key also counts the operations fused into it, and those depend on what ran
+/// around it. A clip of three chunks warmed alone left a request of three to
+/// tune its projector again; with a clip run as a group of four and another
+/// after it, as five is, it did not.
+pub const WARM_UP_CHUNKS: [usize; 4] = [1, 2, 3, 5];
+
+/// The longest clip, in 30-second chunks, whose shapes the warm-up tunes:
+/// two and a half minutes. A longer one tunes the prefill at its prompt's
+/// bucket, and decoding steps past [`warm_up_positions`], its first time.
+///
+/// Not longer, because the warm-up's clips take the memory a request of
+/// their length does, and a load that needs more than the model's
+/// `estimated_vram_bytes` fails where the model fit before: six chunks took
+/// Voxtral Mini to 9 GB against its 7. A request that long needs that memory
+/// whenever it comes, so it may as well tune then too.
+pub const WARM_UP_MAX_CHUNKS: usize = 5;
+
+/// The tokens of a prompt over `chunks` chunks: `<s>[INST][BEGIN_AUDIO]`,
+/// 375 a chunk, `[/INST]`, `lang:xx` and `[TRANSCRIBE]`. The language takes
+/// three or four tokens, which moves no prompt across a bucket.
+pub const fn prompt_tokens(chunks: usize, tokens_per_chunk: usize) -> usize {
+    3 + chunks * tokens_per_chunk + 1 + 3 + 1
+}
+
+/// The cache depth the warm-up's decoding steps reach: the deepest a clip of
+/// [`WARM_UP_MAX_CHUNKS`] and its longest transcript attend over.
+pub fn warm_up_positions(tokens_per_chunk: usize, max_new_tokens: usize) -> usize {
+    depth_for(prompt_tokens(WARM_UP_MAX_CHUNKS, tokens_per_chunk) + max_new_tokens)
+}
+
 /// The checkpoint's name of the output head's weight.
 pub const HEAD: &str = "language_model.lm_head.weight";
 
@@ -437,13 +482,33 @@ impl Voxtral {
 
     /// The audio embeddings of `features`: `(chunks * tokens_per_chunk,
     /// text_hidden)`, in the order the prompt's placeholders take them.
+    ///
+    /// The tower reads each 30-second chunk on its own, so the chunks go
+    /// through it [`ENCODE_GROUP`] at a time, a group a batch: the tower and
+    /// the projector then run at one of that many shapes however long the
+    /// clip, and the warm-up tunes them all (see [`WARM_UP_CHUNKS`]).
     pub fn encode_audio(&self, features: &Features, taps: &mut Taps) -> Tensor<2> {
         let mels = self.config.audio_config.num_mel_bins;
-        let data = TensorData::new(features.data.clone(), [features.chunks, mels, CHUNK_FRAMES]);
-        let features = Tensor::<3>::from_data(data, &self.device).cast(self.dtype);
-        taps.record("mel", &features);
-        let encoded = self.model.audio_tower.forward(features, taps);
-        let audio = self.model.multi_modal_projector.forward(encoded);
+        let per_chunk = mels * CHUNK_FRAMES;
+        let mut groups = Vec::with_capacity(features.chunks.div_ceil(ENCODE_GROUP));
+        let mut off = Taps::off();
+        for (i, group) in features.data.chunks(ENCODE_GROUP * per_chunk).enumerate() {
+            // Only a clip of one group is tapped: the taps compare one.
+            let taps = if i == 0 && features.chunks <= ENCODE_GROUP {
+                &mut *taps
+            } else {
+                &mut off
+            };
+            let data = TensorData::new(
+                group.to_vec(),
+                [group.len() / per_chunk, mels, CHUNK_FRAMES],
+            );
+            let group = Tensor::<3>::from_data(data, &self.device).cast(self.dtype);
+            taps.record("mel", &group);
+            let encoded = self.model.audio_tower.forward(group, taps);
+            groups.push(self.model.multi_modal_projector.forward(encoded));
+        }
+        let audio = Tensor::cat(groups, 0);
         taps.record("proj", &audio);
         audio
     }
@@ -492,8 +557,6 @@ impl Voxtral {
     /// is queued, fed that token on the device, before the host has read it.
     /// With the taps on, the steps run as plain operations instead, so that
     /// every step's logits can be read.
-    // The parity test and the tests decode without scores.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn generate(
         &self,
         input_ids: &[u32],
@@ -703,6 +766,29 @@ impl Voxtral {
         result.map(|()| (tokens, scores, state))
     }
 
+    /// Gives back a cache grown past [`RESERVED_POSITIONS`], holding a cache
+    /// of that size again: the warm-up's longest clips grow it, and the
+    /// backend should not hold their positions until a request needs them.
+    pub fn shrink_cache(&self) {
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        if cache
+            .as_ref()
+            .is_some_and(|state| state.capacity() > RESERVED_POSITIONS)
+        {
+            *cache = None;
+            *cache = Some(self.device.memory_persistent_allocations((), |()| {
+                TransformerState::new(
+                    &self.config.text_config,
+                    RESERVED_POSITIONS,
+                    self.dtype,
+                    &self.device,
+                )
+            }));
+        }
+    }
+
     /// When the last request's decoding reached its first token and its
     /// last.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -710,13 +796,15 @@ impl Voxtral {
         self.times.lock().ok().and_then(|times| *times)
     }
 
-    /// Compiles, tunes and runs a decoding step at every depth of the
-    /// reserved cache, so that no request pays for a depth's first step: what
+    /// Compiles, tunes and runs a decoding step at every depth up to
+    /// `positions`, so that no request pays for a depth's first step: what
     /// the warm-up adds to a transcription of silence, which only reaches
     /// the first depths. The steps write keys and values past every
     /// request's prompt, which a request's own steps overwrite before they
-    /// read them.
-    pub fn warm_up_steps(&self) -> Result<(), String> {
+    /// read them. The depths past the cache's capacity run over a cache of
+    /// their own, given back before this returns: a step's kernels are the
+    /// same over any cache that holds its depth.
+    pub fn warm_up_steps(&self, positions: usize) -> Result<(), String> {
         let state = self
             .cache
             .lock()
@@ -730,25 +818,38 @@ impl Voxtral {
                     &self.device,
                 )
             });
-        let mut decoder = StepDecoder::new(
-            &self.model.language_model,
-            state,
-            None,
-            false,
-            Scoring::Off,
-            &self.device,
-        );
-        let mut depth = crate::voxtral::decode::MIN_DEPTH;
-        let mut result = Ok(());
-        while depth <= RESERVED_POSITIONS {
-            let next = decoder.enqueue(depth - 1, Fed::Host(0));
-            if let Err(err) = finish_read(start_read(next)) {
-                result = Err(err);
-                break;
+        let capacity = state.capacity();
+        let steps = |state: TransformerState, depths: &mut usize, last: usize| {
+            let mut decoder = StepDecoder::new(
+                &self.model.language_model,
+                state,
+                None,
+                false,
+                Scoring::Off,
+                &self.device,
+            );
+            let mut result = Ok(());
+            while *depths <= last {
+                let next = decoder.enqueue(*depths - 1, Fed::Host(0));
+                if let Err(err) = finish_read(start_read(next)) {
+                    result = Err(err);
+                    break;
+                }
+                *depths *= 2;
             }
-            depth *= 2;
+            (decoder.into_state(), result)
+        };
+        let mut depth = crate::voxtral::decode::MIN_DEPTH;
+        let (mut state, mut result) = steps(state, &mut depth, capacity.min(positions));
+        if result.is_ok() && depth <= positions {
+            let deeper = TransformerState::new(
+                &self.config.text_config,
+                positions,
+                self.dtype,
+                &self.device,
+            );
+            result = steps(deeper, &mut depth, positions).1;
         }
-        let mut state = decoder.into_state();
         // A step that keeps scores, or alternatives, fuses into other kernels
         // than a plain one: compiled here too, at the first depth, so the
         // first request that asks for words does not pay for them.
@@ -786,6 +887,49 @@ mod tests {
     use super::*;
     use crate::inference::{MAX_NEW_TOKENS, model_dtype, select_device};
     use crate::voxtral::audio::{self, CHUNK_SAMPLES};
+
+    /// Every clip of up to [`WARM_UP_MAX_CHUNKS`] runs in buckets one of
+    /// [`WARM_UP_CHUNKS`] does: each group of its chunks through the tower
+    /// (the group, its frames and its tokens) and its prompt, each rounded up
+    /// to a power of two, as CubeCL tunes them.
+    #[test]
+    fn the_warm_up_covers_every_clip_it_claims() {
+        // Voxtral Mini's and Small's: 1500 encoder frames a chunk, folded
+        // four to a token.
+        let (frames, per_chunk) = (1500, 375);
+        let groups = |chunks: usize| {
+            (0..chunks)
+                .step_by(ENCODE_GROUP)
+                .map(move |first| (chunks - first).min(ENCODE_GROUP))
+        };
+        let group = |chunks: usize| {
+            [
+                chunks.next_power_of_two(),
+                (frames * chunks).next_power_of_two(),
+                (per_chunk * chunks).next_power_of_two(),
+            ]
+        };
+        let prompt = |chunks: usize| prompt_tokens(chunks, per_chunk).next_power_of_two();
+        let groups_warmed: Vec<_> = WARM_UP_CHUNKS
+            .iter()
+            .flat_map(|&c| groups(c))
+            .map(group)
+            .collect();
+        let prompts_warmed: Vec<_> = WARM_UP_CHUNKS.iter().map(|&c| prompt(c)).collect();
+        for chunks in 1..=WARM_UP_MAX_CHUNKS {
+            for size in groups(chunks) {
+                assert!(
+                    groups_warmed.contains(&group(size)),
+                    "a clip of {chunks} chunks runs a group of {size} the warm-up does not"
+                );
+            }
+            assert!(
+                prompts_warmed.contains(&prompt(chunks)),
+                "a clip of {chunks} chunks prefills a prompt the warm-up does not"
+            );
+        }
+        assert_eq!(warm_up_positions(per_chunk, MAX_NEW_TOKENS), 4096);
+    }
 
     /// The model under `SUPER_VOICE_PARITY_MODEL_DIR`, or Voxtral Mini under
     /// `SUPER_VOICE_BACKEND_DIR`: `None` without either, and the test skips.

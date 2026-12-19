@@ -5,21 +5,21 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Error, Result};
 use burn::prelude::Device;
 use burn::tensor::DType;
-use log::{info, warn};
+use log::{debug, info, warn};
 use tekken::Tekkenizer;
 
 use crate::progress::{Measure, Phase, Report, Step, Tracker};
 use crate::voxtral::Precision;
 use crate::voxtral::audio::{self, CHUNK_SAMPLES, SAMPLE_RATE};
 use crate::voxtral::config::VoxtralConfig;
-use crate::voxtral::decode::{Scoring, TokenScore};
-use crate::voxtral::model::{Taps, Voxtral};
+use crate::voxtral::decode::{Scoring, TokenScore, depth_for};
+use crate::voxtral::model::{RESERVED_POSITIONS, Taps, Voxtral, WARM_UP_CHUNKS, warm_up_positions};
 use crate::voxtral::realtime::config::{RealtimeConfig, Streaming};
 use crate::voxtral::realtime::{self, VoxtralRealtime};
 use crate::words::{self, WordsMode};
@@ -92,16 +92,52 @@ const REALTIME_WARM_UP_CACHE_ENTRIES: u64 = if cfg!(feature = "cuda") {
     640
 };
 
-/// The clips Voxtral Realtime's warm-up transcribes, in seconds of silence:
-/// one, two and three blocks of the encoder's attention, which is every shape
-/// a clip up to 30 seconds runs at. Longer clips compile and tune their own
-/// the first time.
-const REALTIME_WARM_UP_SECONDS: [usize; 3] = [11, 26, 30];
+/// The clips Voxtral Realtime's warm-up transcribes, in blocks of the
+/// encoder's attention (15 seconds each): the first clip of every set of
+/// shapes a clip of up to [`REALTIME_WARM_UP_CLIP_SECONDS`] runs at.
+///
+/// The blocks are a batch, so a clip runs the tower at its block count and
+/// 750 frames a block, and the projector at a quarter of those; CubeCL tunes
+/// each at its sizes rounded up to a power of two. Four blocks share three's
+/// buckets: `the_realtime_warm_up_covers_every_clip` checks it. A clip's
+/// decoding steps are [`VoxtralRealtime::warm_up_steps`]'.
+const REALTIME_WARM_UP_BLOCKS: [usize; 3] = [1, 2, 3];
+
+/// The longest clip, in seconds, whose encoder shapes Voxtral Realtime's
+/// warm-up tunes: what four blocks hold behind the padding a clip gets.
+///
+/// Not longer, for the reason [`crate::voxtral::model::WARM_UP_MAX_CHUNKS`]
+/// gives and more so: the tower attends over every block of a clip at once,
+/// and seventeen blocks took the card to 18 GB against the model's 7. A
+/// session encodes a chunk at a time and is not bounded by this.
+///
+/// Read by the test that holds [`REALTIME_WARM_UP_BLOCKS`] to it.
+#[cfg_attr(not(test), allow(dead_code))]
+const REALTIME_WARM_UP_CLIP_SECONDS: usize = 50;
+
+/// How many of [`WARM_UP_CHUNKS`], and of [`REALTIME_WARM_UP_BLOCKS`], a load
+/// that finds its kernels built warms up: the first clips, the ones nearly
+/// every dictation runs at.
+///
+/// The rest are there to be tuned, and tuning is kept with the kernels and
+/// keyed, like the marker that says it is done, on this build. Once built,
+/// a shape costs a load only the time to read its kernels back, which a
+/// request at that shape pays on its own in a fraction of what running every
+/// clip on every load would.
+const LOAD_WARM_UP_CHUNKS: usize = 1;
+
+/// [`LOAD_WARM_UP_CHUNKS`] for Voxtral Realtime: three blocks, every clip
+/// the warm-up runs; a load leaves out only the deeper decoding steps.
+const LOAD_WARM_UP_BLOCKS: usize = 3;
+
+/// The longest session, in seconds, whose decoding steps Voxtral Realtime's
+/// warm-up tunes: five minutes. A longer one tunes the steps past its depth
+/// its first time.
+const REALTIME_WARM_UP_MAX_SECONDS: usize = 300;
 
 /// The silence Voxtral Realtime's warm-up streams through a session, in
 /// seconds: enough for its decoder to take steps.
 const REALTIME_WARM_UP_STREAM_SECONDS: usize = 3;
-
 /// Encoder and decoder layers the kernel build keeps, see
 /// [`VoxtralEngine::build_kernels`]: two, so that what runs between one layer
 /// and the next is there too.
@@ -401,18 +437,23 @@ impl VoxtralEngine {
         let built = std::thread::scope(|scope| {
             scope.spawn(|| tracker.run());
             let _finish = Finish(&tracker);
-            tracker.enter(
-                Step::BuildingKernels,
-                Measure::cache_entries(config.warm_up_entries()),
-            );
-            let mut engine = Self {
+            let engine = Self {
                 model: Model::zeroed(&config, &tokenizer, &tekken_json, dtype, precision, &device)?,
                 tokenizer,
                 mel_filters: audio::mel_filters(),
                 device_name,
                 scorer: format!("{}.token_min", precision.scorer_weights(dtype)),
             };
-            engine.warm_up()
+            let done = Arc::new(AtomicU64::new(0));
+            tracker.enter(
+                Step::BuildingKernels,
+                Measure::warm_up(
+                    config.warm_up_entries(),
+                    Arc::clone(&done),
+                    engine.warm_up_parts(true),
+                ),
+            );
+            engine.warm_up(&done, true)
         });
         device.memory_cleanup();
         if let Err(err) = device.sync() {
@@ -492,7 +533,7 @@ impl VoxtralEngine {
             }
         };
         info!("{} mapped in {:.1?}", config.name(), started.elapsed());
-        let mut engine = Self {
+        let engine = Self {
             model,
             tokenizer,
             mel_filters: audio::mel_filters(),
@@ -513,8 +554,17 @@ impl VoxtralEngine {
             Phase::InitialSetup => Step::BuildingKernels,
             Phase::Loading => Step::WarmingUp,
         };
-        tracker.enter(step, Measure::cache_entries(config.warm_up_entries()));
-        engine.warm_up()?;
+        let built = phase == Phase::InitialSetup;
+        let done = Arc::new(AtomicU64::new(0));
+        tracker.enter(
+            step,
+            Measure::warm_up(
+                config.warm_up_entries(),
+                Arc::clone(&done),
+                engine.warm_up_parts(built),
+            ),
+        );
+        engine.warm_up(&done, built)?;
         Ok(engine)
     }
 
@@ -524,63 +574,175 @@ impl VoxtralEngine {
     }
 
     /// Compile and tune the kernels a transcription runs before the first
-    /// request needs them.
+    /// request needs them, counting the parts done into `done` (see
+    /// [`Self::warm_up_parts`]).
     ///
     /// CubeCL compiles kernels the first time it meets them and tunes each
-    /// operation against its candidates per shape, so without this the first
-    /// request of a load pays for all of it. A clip of silence walks the
-    /// encoder, the projector, the prefill and a few decoding steps at the
-    /// shapes a clip under 30 seconds — the daemon's usual request — uses.
+    /// operation against its candidates per bucket of its shape, so without
+    /// this the first request at each bucket pays for all of it. With `build`,
+    /// on a load that finds no kernels built for this build, the warm-up runs
+    /// a clip of silence at every set of buckets a clip of up to two and a
+    /// half minutes reaches (Voxtral Realtime's, fifty seconds) — the encoder,
+    /// the projector, the prefill and a few decoding steps — and then a
+    /// decoding step at every depth such a clip's transcript, or a session of
+    /// five minutes, attends over. Without it, only the first clips and the
+    /// steps of the cache a load keeps, see [`LOAD_WARM_UP_CHUNKS`]. A
+    /// dictation's context changes no shape: the prompt has no place for it
+    /// (see [`crate::vocabulary`]).
     ///
     /// A failure fails the load. The warm-up runs what every transcription
     /// runs, so a kernel that will not compile or a card that runs out of
     /// memory here fails each request after it too; better the daemon hears
     /// it now, with the reason, than a backend that says `ready` and never
     /// transcribes.
-    fn warm_up(&mut self) -> Result<()> {
+    fn warm_up(&self, done: &AtomicU64, build: bool) -> Result<()> {
         let started = std::time::Instant::now();
         let entries = crate::progress::cache_entries();
-        let clips: Vec<usize> = match &self.model {
-            Model::Voxtral(_) => vec![CHUNK_SAMPLES],
-            Model::Realtime { .. } => REALTIME_WARM_UP_SECONDS
-                .iter()
-                .map(|s| s * SAMPLE_RATE as usize)
-                .collect(),
+        let result = match &self.model {
+            Model::Voxtral(model) => self.warm_up_voxtral(model, done, build),
+            Model::Realtime {
+                model,
+                streaming,
+                prompt,
+            } => self.warm_up_realtime(model, streaming, prompt, done, build),
         };
-        let mut result = Ok(Vec::new());
-        for samples in clips {
-            // Forced, since the model is right to answer silence with its
-            // end-of-sequence token and a run that stops at the prefill
-            // warms no decoding step.
-            result = self.decode(&vec![0.0; samples], "en", Some(&WARM_UP_TOKENS));
-            if result.is_err() {
-                break;
-            }
-        }
-        if matches!(self.model, Model::Realtime { .. }) {
-            result = result.and_then(|tokens| self.warm_up_stream().map(|()| tokens));
-        }
-        // A clip of silence reaches only the first depths of the decoder's
-        // cache; a step at each of the others compiles and tunes the rest.
-        if let Model::Voxtral(model) = &self.model {
-            result = result.and_then(|tokens| {
-                model
-                    .warm_up_steps()
-                    .map_err(|e| anyhow::anyhow!("Failed to warm the decoding steps: {e}"))
-                    .map(|()| tokens)
-            });
-        }
         self.model.release_scratch();
-        let tokens = result
-            .with_context(|| format!("the warm-up failed after {:.1?}", started.elapsed()))?;
+        result.with_context(|| format!("the warm-up failed after {:.1?}", started.elapsed()))?;
         // The entries written are what `WARM_UP_CACHE_ENTRIES` estimates
         // when the cache started empty.
         info!(
-            "warmed up in {:.1?} ({} tokens, {} new kernel-cache entries)",
+            "warmed up in {:.1?} ({} parts, {} new kernel-cache entries)",
             started.elapsed(),
-            tokens.len(),
+            done.load(Ordering::Relaxed),
             crate::progress::cache_entries().saturating_sub(entries)
         );
+        Ok(())
+    }
+
+    /// The parts [`Self::warm_up`] counts as it goes, with `build` or
+    /// without: a clip each, then for Voxtral Realtime a session, then the
+    /// decoding steps.
+    fn warm_up_parts(&self, build: bool) -> u64 {
+        let parts = match &self.model {
+            Model::Voxtral(_) => {
+                warm_up_clips(&WARM_UP_CHUNKS, LOAD_WARM_UP_CHUNKS, build).len() + 1
+            }
+            Model::Realtime { .. } => {
+                warm_up_clips(&REALTIME_WARM_UP_BLOCKS, LOAD_WARM_UP_BLOCKS, build).len()
+                    + 1
+                    + usize::from(build)
+            }
+        };
+        parts as u64
+    }
+
+    /// [`Self::warm_up`] for Voxtral: a clip of each of [`WARM_UP_CHUNKS`],
+    /// then the steps; without `build`, the first clip and the steps the
+    /// cache it keeps holds.
+    fn warm_up_voxtral(&self, model: &Voxtral, done: &AtomicU64, build: bool) -> Result<()> {
+        let config = model.config();
+        let per_chunk = config.audio_tokens_per_chunk();
+        let mels = config.audio_config.num_mel_bins;
+        for &chunks in warm_up_clips(&WARM_UP_CHUNKS, LOAD_WARM_UP_CHUNKS, build) {
+            let started = std::time::Instant::now();
+            // Silence's spectrogram or any other: only the shapes matter.
+            let features = audio::Features {
+                data: vec![0.0; chunks * mels * audio::CHUNK_FRAMES],
+                chunks,
+            };
+            let input_ids = prompt(
+                &self.tokenizer,
+                chunks * per_chunk,
+                config.audio_token_id,
+                "en",
+            )?;
+            let encoded = model.encode_audio(&features, &mut Taps::off());
+            // Forced, since the model is right to answer silence with its
+            // end-of-sequence token and a run that stops at the prefill
+            // warms no decoding step.
+            model
+                .generate(
+                    &input_ids,
+                    encoded,
+                    MAX_NEW_TOKENS,
+                    Some(&WARM_UP_TOKENS),
+                    &mut Taps::off(),
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to warm a clip of {chunks} chunks: {e}"))?;
+            done.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                "warmed a clip of {chunks} chunks in {:.1?}",
+                started.elapsed()
+            );
+        }
+        // The clips reach only the first depths of the decoder's cache; a
+        // step at each of the others compiles and tunes the rest.
+        let positions = if build {
+            warm_up_positions(per_chunk, MAX_NEW_TOKENS)
+        } else {
+            RESERVED_POSITIONS
+        };
+        model
+            .warm_up_steps(positions)
+            .map_err(|e| anyhow::anyhow!("Failed to warm the decoding steps: {e}"))?;
+        done.fetch_add(1, Ordering::Relaxed);
+        model.shrink_cache();
+        Ok(())
+    }
+
+    /// [`Self::warm_up`] for Voxtral Realtime: a clip of each of
+    /// [`REALTIME_WARM_UP_BLOCKS`], a session, then the steps; without
+    /// `build`, the first clips and the session.
+    fn warm_up_realtime(
+        &self,
+        model: &VoxtralRealtime,
+        streaming: &Streaming,
+        prompt: &[u32],
+        done: &AtomicU64,
+        build: bool,
+    ) -> Result<()> {
+        let config = model.config();
+        let per_token = config.audio_length_per_tok;
+        let mels = config.audio_config.num_mel_bins;
+        for &blocks in warm_up_clips(&REALTIME_WARM_UP_BLOCKS, LOAD_WARM_UP_BLOCKS, build) {
+            let started = std::time::Instant::now();
+            // Whole tokens that fill `blocks` blocks of the tower's attention.
+            let frames = blocks * config.mel_frames_per_block() / per_token * per_token;
+            let encoded = model
+                .encode_audio(&vec![0.0; mels * frames], &mut Taps::off())
+                .map_err(|e| anyhow::anyhow!("Failed to encode the audio: {e}"))?;
+            // Bounded, not forced: the steps a transcription takes are
+            // captured and replayed, feeding the model's own tokens back on
+            // the device, and that is what the warm-up must run.
+            model
+                .generate(
+                    prompt,
+                    &encoded,
+                    streaming.delay_tokens,
+                    None,
+                    Some(WARM_UP_TOKENS.len()),
+                    &mut Taps::off(),
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to warm a clip of {blocks} blocks: {e}"))?;
+            done.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                "warmed a clip of {blocks} blocks in {:.1?}",
+                started.elapsed()
+            );
+        }
+        self.warm_up_stream()?;
+        done.fetch_add(1, Ordering::Relaxed);
+        if !build {
+            return Ok(());
+        }
+        let tokens = (REALTIME_WARM_UP_MAX_SECONDS * SAMPLE_RATE as usize)
+            .div_ceil(streaming.samples_per_token)
+            + streaming.left_pad_tokens
+            + streaming.right_pad_tokens();
+        model
+            .warm_up_steps(depth_for(tokens - 1), streaming.delay_tokens)
+            .map_err(|e| anyhow::anyhow!("Failed to warm the decoding steps: {e}"))?;
+        done.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -627,7 +789,7 @@ impl VoxtralEngine {
         };
         let started = std::time::Instant::now();
         let scoring = scoring_for(words);
-        let (tokens, scores) = self.decode_scored(audio_data, lang_code, None, scoring)?;
+        let (tokens, scores) = self.decode_scored(audio_data, lang_code, scoring)?;
         let text = self
             .tokenizer
             .decode(&tokens, tekken::SpecialTokenPolicy::Ignore)
@@ -712,24 +874,12 @@ impl VoxtralEngine {
         self.model.release_scratch();
     }
 
-    /// Audio to generated tokens, the model's own unless `forced`.
-    fn decode(
-        &self,
-        audio_data: &[f32],
-        lang_code: &str,
-        forced: Option<&[u32]>,
-    ) -> Result<Vec<u32>> {
-        self.decode_scored(audio_data, lang_code, forced, Scoring::Off)
-            .map(|(tokens, _)| tokens)
-    }
-
-    /// [`Self::decode`], with each token's scores as `scoring` asks, which
-    /// only Voxtral Mini and Small keep.
+    /// Audio to generated tokens, with each token's scores as `scoring`
+    /// asks, which only Voxtral Mini and Small keep.
     fn decode_scored(
         &self,
         audio_data: &[f32],
         lang_code: &str,
-        forced: Option<&[u32]>,
         scoring: Scoring,
     ) -> Result<(Vec<u32>, Vec<TokenScore>)> {
         match &self.model {
@@ -748,7 +898,7 @@ impl VoxtralEngine {
                     &input_ids,
                     audio,
                     MAX_NEW_TOKENS,
-                    forced,
+                    None,
                     scoring,
                     &mut Taps::off(),
                 )
@@ -763,16 +913,12 @@ impl VoxtralEngine {
                 let audio = model
                     .encode_audio(&mel, &mut Taps::off())
                     .map_err(|e| anyhow::anyhow!("Failed to encode the audio: {e}"))?;
-                // The warm-up's tokens only bound its steps here: the steps
-                // a transcription takes are captured and replayed, feeding
-                // the model's own tokens back on the device, and that is
-                // what the warm-up must run.
                 model.generate_scored(
                     prompt,
                     &audio,
                     streaming.delay_tokens,
                     None,
-                    forced.map(<[u32]>::len),
+                    None,
                     scoring,
                     &mut Taps::off(),
                 )
@@ -871,6 +1017,16 @@ fn warm_marker_for(model_dir: &Path) -> Option<PathBuf> {
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(warm_marker)
+}
+
+/// The clips of `all` a warm-up runs: every one with `build`, the first
+/// `on_load` without.
+fn warm_up_clips(all: &[usize], on_load: usize, build: bool) -> &[usize] {
+    if build {
+        all
+    } else {
+        &all[..on_load.min(all.len())]
+    }
 }
 
 /// [`warm_marker_for`] by the model's name.
@@ -1060,6 +1216,47 @@ mod tests {
                     .map(|d| format!("{d}/models/voxtral-mini-3b-2507/tekken.json"))
             })
             .filter(|p| Path::new(p).exists())
+    }
+
+    /// Every clip of up to [`REALTIME_WARM_UP_MAX_SECONDS`] runs the tower
+    /// and the projector in the buckets one of [`REALTIME_WARM_UP_BLOCKS`]
+    /// does: its block count, its frames and its tokens, each rounded up to
+    /// a power of two, as CubeCL tunes them.
+    #[test]
+    fn the_realtime_warm_up_covers_every_clip() {
+        // Voxtral Mini 4B Realtime's: a 750-frame window, four frames a
+        // token, 1280 samples a token, 32 tokens of left padding and a delay
+        // of six.
+        let (window, fold, per_token) = (750, 4, 1280);
+        let streaming = Streaming {
+            samples_per_token: per_token,
+            left_pad_tokens: 32,
+            delay_tokens: 6,
+        };
+        let buckets = |blocks: usize| {
+            [
+                blocks.next_power_of_two(),
+                (window * blocks).next_power_of_two(),
+                (window * blocks / fold).next_power_of_two(),
+            ]
+        };
+        let warmed: Vec<_> = REALTIME_WARM_UP_BLOCKS
+            .iter()
+            .map(|&b| buckets(b))
+            .collect();
+        // The longest clip, padded: its tokens, two mel frames an encoder
+        // frame, a window of encoder frames a block.
+        let tokens = (REALTIME_WARM_UP_CLIP_SECONDS * SAMPLE_RATE as usize).div_ceil(per_token)
+            + streaming.left_pad_tokens
+            + streaming.right_pad_tokens();
+        let most = (tokens * per_token / 160).div_ceil(2 * window);
+        assert!(most >= *REALTIME_WARM_UP_BLOCKS.last().unwrap());
+        for blocks in 1..=most {
+            assert!(
+                warmed.contains(&buckets(blocks)),
+                "a clip of {blocks} blocks runs at buckets the warm-up does not"
+            );
+        }
     }
 
     #[test]

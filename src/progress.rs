@@ -6,8 +6,9 @@
 //! 120 seconds once it has reported progress at all, so every step here is
 //! measured by something that moves while the work does: the bytes of the
 //! checkpoint read so far, then the entries CubeCL writes to its kernel cache
-//! as it compiles and tunes. How long each accelerator goes between two
-//! entries is in `docs/port-notes.md`.
+//! as it compiles and tunes, or the parts of the warm-up done where it finds
+//! them cached. How long each accelerator goes between two entries is in
+//! `docs/port-notes.md`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -70,17 +71,27 @@ pub struct Report {
 pub enum Measure {
     /// Bytes read of a known total. The counter is shared with whatever reads.
     Bytes { read: Arc<AtomicU64>, total: u64 },
-    /// Entries written to the kernel cache since the step began, against how
-    /// many a warm-up is expected to write.
-    CacheEntries { start: u64, expected: u64 },
+    /// A warm-up: the further of the entries written to the kernel cache
+    /// since the step began, against how many it is expected to write, and
+    /// the parts of it done, of `parts`, which move on a load that finds
+    /// every kernel cached and so writes no entry.
+    WarmUp {
+        start: u64,
+        expected: u64,
+        done: Arc<AtomicU64>,
+        parts: u64,
+    },
 }
 
 impl Measure {
-    /// The entries a warm-up is about to write, counted from now.
-    pub fn cache_entries(expected: u64) -> Self {
-        Measure::CacheEntries {
+    /// A warm-up of `parts` parts, counted into `done`, about to write
+    /// `expected` entries, counted from now; see [`Self::WarmUp`].
+    pub fn warm_up(expected: u64, done: Arc<AtomicU64>, parts: u64) -> Self {
+        Measure::WarmUp {
             start: cache_entries(),
             expected,
+            done,
+            parts,
         }
     }
 
@@ -93,8 +104,15 @@ impl Measure {
                 let fraction = fraction.min(0.999) as f32;
                 fraction
             }
-            Measure::CacheEntries { start, expected } => {
-                estimate(cache_entries().saturating_sub(*start), *expected)
+            Measure::WarmUp {
+                start,
+                expected,
+                done,
+                parts,
+            } => {
+                #[allow(clippy::cast_precision_loss)]
+                let done = done.load(Ordering::Relaxed) as f32 / (*parts).max(1) as f32;
+                estimate(cache_entries().saturating_sub(*start), *expected).max(done.min(0.999))
             }
         }
     }
@@ -225,6 +243,17 @@ mod tests {
             assert!(fraction < 1.0, "{done}: {fraction}");
             last = fraction;
         }
+    }
+
+    #[test]
+    fn a_warm_up_moves_with_its_parts_when_it_writes_no_entry() {
+        let done = Arc::new(AtomicU64::new(0));
+        let measure = Measure::warm_up(1_000, Arc::clone(&done), 4);
+        assert!(measure.fraction().abs() < f32::EPSILON);
+        done.store(1, Ordering::Relaxed);
+        assert!((measure.fraction() - 0.25).abs() < 1e-6);
+        done.store(4, Ordering::Relaxed);
+        assert!(measure.fraction() < 1.0);
     }
 
     #[test]
