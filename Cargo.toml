@@ -22,8 +22,9 @@
     anyhow = "1"
     axum = { version = "0.8", default-features = false, features = ["json", "tokio", "ws"] }
     # The model in `src/voxtral` is written against Burn, pinned by revision to
-    # the fork's `wip/asr-combined`: the stack the S1, Qwen TTS and Qwen3-ASR
-    # backends run on (upstream Burn plus the fork's fusion fixes and
+    # the fork's `wip/burn-kquant-windows`, which is `wip/asr-combined` plus a
+    # fix that lets the GGUF reader build on Windows. That is the stack the S1,
+    # Qwen TTS and Qwen3-ASR backends run on (upstream Burn plus the fork's fusion fixes and
     # `burn-kquant`, with the loader that turns safetensors weights into
     # K-quant blocks as they are read), plus `burn-kquant`'s GGUF reader, its
     # product of many rows by the blocks, and two commits that let an f16
@@ -37,22 +38,22 @@
     # at all — CubeCL compiles every kernel at runtime for whatever device it
     # finds, which is also why one build per target covers every GPU generation
     # instead of one per CUDA compute capability.
-    burn = { git = "https://github.com/jorge-menjivar/burn.git", rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2", features = ["default", "cubecl"] }
+    burn = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", features = ["default", "cubecl"] }
     # Keeps the decoder's projections as Q4_K and Q6_K blocks on the GPU and
     # computes with them there (`src/voxtral/kquant.rs`), runs the norms as
     # one kernel each, and with its `loader` feature makes the blocks from
     # the checkpoint's bf16 weights at load and caches them; with `gguf` it
     # reads them from a published GGUF instead (`src/voxtral/gguf.rs`). Its
     # features name the backend its kernels run on.
-    burn-kquant = { git = "https://github.com/jorge-menjivar/burn.git", rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2", default-features = false, features = ["loader", "gguf"] }
+    burn-kquant = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", default-features = false, features = ["loader", "gguf"] }
     # Declares reads eager around the decode's token read, so that it is
     # copied before the next step is queued (`src/voxtral/model.rs`).
-    burn-std = { git = "https://github.com/jorge-menjivar/burn.git", rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2", default-features = false, features = ["std"] }
+    burn-std = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", default-features = false, features = ["std"] }
     # The binary's build ID, which CubeCL keys its compiled kernels on: the
     # warm marker in `inference.rs` goes by the same key. Already in the
     # graph through CubeCL.
     buildid = "1"
-    burn-store = { git = "https://github.com/jorge-menjivar/burn.git", rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2", features = ["std", "safetensors"] }
+    burn-store = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", features = ["std", "safetensors"] }
     # CubeCL keeps compiled kernels and tuning results on disk only with its
     # `persistence` feature, which Burn leaves to its GPU backends' defaults;
     # asking for it here keeps it on in every build, whatever a backend's
