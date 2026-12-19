@@ -42,8 +42,10 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
+      # On the CPU build (flex): the runner has no GPU, and the tests that
+      # compute, as Voxtral Realtime's time embedding does, need a device.
       - name: Run tests
-        run: just test --verbose
+        run: just test --no-default-features --features flex --verbose
 
   fmt:
     name: Rustfmt
@@ -143,11 +145,12 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-llvmcov-${{ hashFiles('**/Cargo.lock') }}
 
-      # No GPU here: covers the protocol/handler/inference unit tests. The model
-      # load + ML decode path is GPU/weights-gated (the `transcribe_e2e` test,
-      # which self-skips here), so it is intentionally not counted.
+      # No GPU here, so the CPU build (flex), as the test job: covers the
+      # protocol/handler/inference unit tests. The model load + ML decode path is
+      # weights-gated (the `transcribe_e2e` test, which self-skips here), so it
+      # is intentionally not counted.
       - name: Coverage (lcov + summary)
-        run: just coverage-lcov
+        run: just coverage-lcov --no-default-features --features flex
 
       - uses: actions/upload-artifact@v7
         with:
@@ -195,7 +198,7 @@ jobs:
       # Same GPU-less scope as the lcov job: renders the static report to
       # target/llvm-cov/html/ (the GPU/weights-gated decode path self-skips).
       - name: Generate HTML coverage report
-        run: just coverage --html
+        run: just coverage --html --no-default-features --features flex
 
       # Drop a shields.io "endpoint" JSON beside the HTML so the README badge
       # reads the latest line-% straight from Pages — no Gist or PAT. `report`

@@ -164,8 +164,8 @@ coverage *args:
     cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' {{ args }}
 
 # Coverage for CI: write lcov.info and print a summary.
-coverage-lcov:
-    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info
+coverage-lcov *args:
+    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info {{ args }}
     cargo llvm-cov report --summary-only --ignore-filename-regex 'tests/'
 
 # Full local CI gate: format, lint, build, test
