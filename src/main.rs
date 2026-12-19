@@ -16,6 +16,7 @@
 #![allow(clippy::doc_markdown)]
 
 mod inference;
+mod memory;
 mod progress;
 mod session;
 mod transport;

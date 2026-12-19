@@ -14,12 +14,15 @@ use burn::tensor::DType;
 use log::{debug, info, warn};
 use tekken::Tekkenizer;
 
+use crate::memory;
 use crate::progress::{Measure, Phase, Report, Step, Tracker};
 use crate::voxtral::Precision;
 use crate::voxtral::audio::{self, CHUNK_SAMPLES, SAMPLE_RATE};
 use crate::voxtral::config::VoxtralConfig;
 use crate::voxtral::decode::{Scoring, TokenScore, depth_for};
-use crate::voxtral::model::{RESERVED_POSITIONS, Taps, Voxtral, WARM_UP_CHUNKS, warm_up_positions};
+use crate::voxtral::model::{
+    RESERVED_POSITIONS, Taps, Voxtral, WARM_UP_CHUNKS, prompt_tokens, warm_up_positions,
+};
 use crate::voxtral::realtime::config::{RealtimeConfig, Streaming};
 use crate::voxtral::realtime::{self, VoxtralRealtime};
 use crate::words::{self, WordsMode};
@@ -138,6 +141,30 @@ const REALTIME_WARM_UP_MAX_SECONDS: usize = 300;
 /// The silence Voxtral Realtime's warm-up streams through a session, in
 /// seconds: enough for its decoder to take steps.
 const REALTIME_WARM_UP_STREAM_SECONDS: usize = 3;
+
+/// What the device must keep free beyond a clip's estimate, see
+/// [`clip_bytes`]: room for the kernels a first run of a shape compiles, which
+/// CUDA keeps loaded outside the pools, for the estimate's error, and for the
+/// display and the other programs on the card.
+const HEADROOM_BYTES: u64 = 3 << 29;
+
+/// The pool memory a clip of `chunks` 30-second chunks is estimated to take
+/// at its first run, its kernels' tuning included, from what the first
+/// warm-up clip's, of one chunk, took: `one`.
+///
+/// Tuning dominates it: CubeCL benchmarks every candidate kernel of an
+/// operation at its shape's bucket, each size rounded up to a power of two,
+/// and the pools keep the pages of all of them until a cleanup. So a clip
+/// takes what one chunk does times its buckets' growth, which the prompt's
+/// shows (the tower's groups grow with it up to [`ENCODE_GROUP`] chunks and
+/// then stop), and half again for the spread between operations. Measured on
+/// an RTX 3090 (CUDA), Voxtral Mini and Small: see `docs/port-notes.md`.
+///
+/// [`ENCODE_GROUP`]: crate::voxtral::model::ENCODE_GROUP
+fn clip_bytes(one: u64, chunks: usize, tokens_per_chunk: usize) -> u64 {
+    let bucket = |chunks| prompt_tokens(chunks, tokens_per_chunk).next_power_of_two() as u64;
+    one.saturating_mul(bucket(chunks)) / bucket(1) * 3 / 2
+}
 /// Encoder and decoder layers the kernel build keeps, see
 /// [`VoxtralEngine::build_kernels`]: two, so that what runs between one layer
 /// and the next is there too.
@@ -409,6 +436,11 @@ pub struct VoxtralEngine {
     /// The confidence `scorer` id the words this engine scores carry; see
     /// [`crate::words`].
     scorer: String,
+    /// What a clip of one chunk took the pools at its first run, tuning
+    /// included, which [`clip_bytes`] sizes longer clips from: measured by the
+    /// warm-up of the load that built the kernels and kept with its marker
+    /// (see [`warm_marker_for`]). `None` for Voxtral Realtime.
+    chunk_bytes: Option<u64>,
 }
 
 /// A transcript, and when asked for, its text's characters traced to the
@@ -416,6 +448,30 @@ pub struct VoxtralEngine {
 pub struct Transcript {
     pub text: String,
     pub scored: Option<words::Scored>,
+}
+
+impl Transcript {
+    /// The transcripts of an audio's `pieces`, in order, as one: their texts
+    /// a space apart, those without a word left out, and their words where
+    /// every piece has them.
+    fn joined(mut pieces: Vec<Self>) -> Self {
+        if pieces.len() == 1 {
+            return pieces.remove(0);
+        }
+        let pieces: Vec<Self> = pieces.into_iter().filter(|p| !p.text.is_empty()).collect();
+        let text = pieces
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let scored = pieces
+            .into_iter()
+            .map(|p| p.scored)
+            .collect::<Option<Vec<_>>>()
+            .filter(|parts| !parts.is_empty())
+            .map(words::Scored::joined);
+        Self { text, scored }
+    }
 }
 
 impl VoxtralEngine {
@@ -435,6 +491,7 @@ impl VoxtralEngine {
         } else {
             Phase::InitialSetup
         };
+        let known = marker.as_deref().and_then(read_chunk_bytes);
         info!(
             "loading {} from {} ({phase:?})",
             config.name(),
@@ -446,9 +503,9 @@ impl VoxtralEngine {
             // Stops the sampler however this ends, a panic included: the
             // scope waits for it before it lets a panic through.
             let _finish = Finish(&tracker);
-            Self::load_tracked(&files, &config, device, phase, &tracker)
+            Self::load_tracked(&files, &config, device, phase, known, &tracker)
         })?;
-        mark_warm(marker.as_deref());
+        mark_warm(marker.as_deref(), engine.chunk_bytes);
         Ok(engine)
     }
 
@@ -491,6 +548,7 @@ impl VoxtralEngine {
                 mel_filters: audio::mel_filters(),
                 device_name,
                 scorer: format!("{}.token_min", precision.scorer_weights(dtype)),
+                chunk_bytes: None,
             };
             let done = Arc::new(AtomicU64::new(0));
             tracker.enter(
@@ -507,8 +565,7 @@ impl VoxtralEngine {
         if let Err(err) = device.sync() {
             warn!("syncing the device after building the kernels failed: {err}");
         }
-        built?;
-        mark_warm(warm_marker_for(model_dir).as_deref());
+        mark_warm(warm_marker_for(model_dir).as_deref(), built?);
         Ok(())
     }
 
@@ -524,6 +581,7 @@ impl VoxtralEngine {
         config: &Checkpoint,
         device: Option<&str>,
         phase: Phase,
+        known: Option<u64>,
         tracker: &Tracker<'_>,
     ) -> Result<Self> {
         let (device, device_name) = select_device(device);
@@ -581,7 +639,7 @@ impl VoxtralEngine {
             }
         };
         info!("{} mapped in {:.1?}", config.name(), started.elapsed());
-        let engine = Self {
+        let mut engine = Self {
             model,
             tokenizer,
             mel_filters: audio::mel_filters(),
@@ -597,6 +655,7 @@ impl VoxtralEngine {
                 },
                 precision.scorer_weights(dtype)
             ),
+            chunk_bytes: None,
         };
         let step = match phase {
             Phase::InitialSetup => Step::BuildingKernels,
@@ -612,7 +671,10 @@ impl VoxtralEngine {
                 engine.warm_up_parts(built),
             ),
         );
-        engine.warm_up(&done, built)?;
+        let measured = engine.warm_up(&done, built)?;
+        // A load that finds the kernels built tunes nothing, so its own
+        // measure is short of what a first run takes; the build's is kept.
+        engine.chunk_bytes = if built { measured } else { known.or(measured) };
         Ok(engine)
     }
 
@@ -638,12 +700,22 @@ impl VoxtralEngine {
     /// dictation's context changes no shape: the prompt has no place for it
     /// (see [`crate::vocabulary`]).
     ///
+    /// A clip of Voxtral's longer than the first runs only where the device
+    /// has room for it, by [`clip_bytes`]: a clip takes the memory a request
+    /// of its length does, and its first run, which tunes, takes several
+    /// times that. The warm-up stops at the last clip that fits, and a longer
+    /// request then builds its kernels when it first comes, if the device has
+    /// room for it then (see [`Self::transcribe_with`]).
+    ///
     /// A failure fails the load. The warm-up runs what every transcription
     /// runs, so a kernel that will not compile or a card that runs out of
     /// memory here fails each request after it too; better the daemon hears
     /// it now, with the reason, than a backend that says `ready` and never
     /// transcribes.
-    fn warm_up(&self, done: &AtomicU64, build: bool) -> Result<()> {
+    ///
+    /// Returns what the first clip of Voxtral's took the pools, see
+    /// [`VoxtralEngine::chunk_bytes`].
+    fn warm_up(&self, done: &AtomicU64, build: bool) -> Result<Option<u64>> {
         let started = std::time::Instant::now();
         let entries = crate::progress::cache_entries();
         let result = match &self.model {
@@ -652,10 +724,13 @@ impl VoxtralEngine {
                 model,
                 streaming,
                 prompt,
-            } => self.warm_up_realtime(model, streaming, prompt, done, build),
+            } => self
+                .warm_up_realtime(model, streaming, prompt, done, build)
+                .map(|()| None),
         };
         self.model.release_scratch();
-        result.with_context(|| format!("the warm-up failed after {:.1?}", started.elapsed()))?;
+        let measured = result
+            .with_context(|| format!("the warm-up failed after {:.1?}", started.elapsed()))?;
         // The entries written are what `WARM_UP_CACHE_ENTRIES` estimates
         // when the cache started empty.
         info!(
@@ -664,7 +739,7 @@ impl VoxtralEngine {
             done.load(Ordering::Relaxed),
             crate::progress::cache_entries().saturating_sub(entries)
         );
-        Ok(())
+        Ok(measured)
     }
 
     /// The parts [`Self::warm_up`] counts as it goes, with `build` or
@@ -684,15 +759,44 @@ impl VoxtralEngine {
         parts as u64
     }
 
-    /// [`Self::warm_up`] for Voxtral: a clip of each of [`WARM_UP_CHUNKS`],
-    /// then the steps; without `build`, the first clip and the steps the
-    /// cache it keeps holds.
-    fn warm_up_voxtral(&self, model: &Voxtral, done: &AtomicU64, build: bool) -> Result<()> {
+    /// [`Self::warm_up`] for Voxtral: a clip of each of [`WARM_UP_CHUNKS`]
+    /// the device has room for, then the steps; without `build`, the first
+    /// clip and the steps the cache it keeps holds. Returns what the first
+    /// clip took the pools.
+    fn warm_up_voxtral(
+        &self,
+        model: &Voxtral,
+        done: &AtomicU64,
+        build: bool,
+    ) -> Result<Option<u64>> {
         let config = model.config();
         let per_chunk = config.audio_tokens_per_chunk();
         let mels = config.audio_config.num_mel_bins;
-        for &chunks in warm_up_clips(&WARM_UP_CHUNKS, LOAD_WARM_UP_CHUNKS, build) {
+        let device = model.device();
+        let clips = warm_up_clips(&WARM_UP_CHUNKS, LOAD_WARM_UP_CHUNKS, build);
+        let mut one = None;
+        let mut longest = 0;
+        for (i, &chunks) in clips.iter().enumerate() {
+            // From empty pools, so that what a clip takes is its own, and what
+            // the device has free is what it can have.
+            model.release_scratch();
+            let free = memory::free(device);
+            if let (Some(one), Some(free)) = (one, free) {
+                let needed = clip_bytes(one, chunks, per_chunk);
+                if needed.saturating_add(HEADROOM_BYTES) > free {
+                    info!(
+                        "the warm-up stops before a clip of {chunks} chunks, which needs about \
+                         {:.1} GiB where the device has {:.1} GiB free; a longer request builds \
+                         its kernels when it first comes",
+                        memory::gib(needed),
+                        memory::gib(free)
+                    );
+                    done.fetch_add((clips.len() - i) as u64, Ordering::Relaxed);
+                    break;
+                }
+            }
             let started = std::time::Instant::now();
+            let held = memory::held(device);
             // Silence's spectrogram or any other: only the shapes matter.
             let features = audio::Features {
                 data: vec![0.0; chunks * mels * audio::CHUNK_FRAMES],
@@ -717,25 +821,50 @@ impl VoxtralEngine {
                     &mut Taps::off(),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to warm a clip of {chunks} chunks: {e}"))?;
+            let took = memory::held(device).saturating_sub(held);
+            // Not under a floor: a pool that had the pages already says little.
+            one.get_or_insert(took.max(1 << 26));
             done.fetch_add(1, Ordering::Relaxed);
-            debug!(
-                "warmed a clip of {chunks} chunks in {:.1?}",
-                started.elapsed()
+            longest = chunks;
+            info!(
+                "warmed a clip of {chunks} chunks in {:.1?}: its pages took {:.2} GiB, \
+                 {} free before it",
+                started.elapsed(),
+                memory::gib(took),
+                free.map_or_else(
+                    || "unknown".to_string(),
+                    |f| format!("{:.2} GiB", memory::gib(f))
+                )
             );
         }
         // The clips reach only the first depths of the decoder's cache; a
-        // step at each of the others compiles and tunes the rest.
-        let positions = if build {
-            warm_up_positions(per_chunk, MAX_NEW_TOKENS)
+        // step at each of the others compiles and tunes the rest, as deep as
+        // the longest clip run and its transcript reach, where the device has
+        // room for a cache that deep.
+        model.release_scratch();
+        let mut positions = if build {
+            warm_up_positions(longest, per_chunk, MAX_NEW_TOKENS)
         } else {
             RESERVED_POSITIONS
         };
+        let deeper = model.cache_growth(positions);
+        if let Some(free) = memory::free(device)
+            && deeper.saturating_add(HEADROOM_BYTES) > free
+        {
+            info!(
+                "the warm-up's decoding steps stop at {RESERVED_POSITIONS} positions: \
+                 {positions} need {:.1} GiB where the device has {:.1} GiB free",
+                memory::gib(deeper),
+                memory::gib(free)
+            );
+            positions = RESERVED_POSITIONS;
+        }
         model
             .warm_up_steps(positions)
             .map_err(|e| anyhow::anyhow!("Failed to warm the decoding steps: {e}"))?;
         done.fetch_add(1, Ordering::Relaxed);
         model.shrink_cache();
-        Ok(())
+        Ok(one)
     }
 
     /// [`Self::warm_up`] for Voxtral Realtime: a clip of each of
@@ -816,6 +945,12 @@ impl VoxtralEngine {
     /// Transcribe 16 kHz mono f32 audio (the daemon resamples upstream),
     /// scoring its tokens as `words` asks: only Voxtral Mini and Small score
     /// them, and nothing is computed for a request that asks for no words.
+    ///
+    /// Voxtral transcribes audio longer than the device has room for in
+    /// pieces of whole 30-second chunks, each its own prompt, the longest the
+    /// device has room for by [`clip_bytes`]: the chunks are read one at a
+    /// time by the tower anyway, and a piece takes what a clip of its length
+    /// does, tuning included on its length's first run.
     pub fn transcribe_with(
         &mut self,
         audio_data: &[f32],
@@ -835,8 +970,60 @@ impl VoxtralEngine {
             Some("auto") | None => "en",
             Some(code) => code,
         };
-        let started = std::time::Instant::now();
         let scoring = scoring_for(words);
+        let pieces = self.pieces(audio_data);
+        if pieces.len() > 1 {
+            info!(
+                "transcribing {:.1}s of audio in {} pieces of up to {:.0}s, the longest the \
+                 device has room for",
+                seconds(audio_data.len()),
+                pieces.len(),
+                seconds(pieces[0].len())
+            );
+        }
+        let mut parts = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            parts.push(self.transcribe_piece(piece, lang_code, scoring)?);
+        }
+        Ok(Transcript::joined(parts))
+    }
+
+    /// The pieces [`Self::transcribe_with`] transcribes `audio_data` in: the
+    /// whole of it, or for Voxtral where the device has no room for that,
+    /// pieces of the most chunks it has room for.
+    fn pieces<'a>(&self, audio_data: &'a [f32]) -> Vec<&'a [f32]> {
+        let (Model::Voxtral(model), Some(one)) = (&self.model, self.chunk_bytes) else {
+            return vec![audio_data];
+        };
+        let chunks = audio_data.len().div_ceil(CHUNK_SAMPLES);
+        if chunks <= 1 {
+            return vec![audio_data];
+        }
+        // The pools are empty: each request hands its memory back.
+        let Some(free) = memory::free(model.device()) else {
+            return vec![audio_data];
+        };
+        let per_chunk = model.config().audio_tokens_per_chunk();
+        let fits = |n: usize| {
+            let positions =
+                depth_for(prompt_tokens(n, per_chunk) + MAX_NEW_TOKENS).next_power_of_two();
+            clip_bytes(one, n, per_chunk)
+                .saturating_add(model.cache_growth(positions))
+                .saturating_add(HEADROOM_BYTES)
+                <= free
+        };
+        let longest = (1..=chunks).rev().find(|&n| fits(n)).unwrap_or(1);
+        audio_data.chunks(longest * CHUNK_SAMPLES).collect()
+    }
+
+    /// [`Self::transcribe_with`] of one piece.
+    fn transcribe_piece(
+        &self,
+        audio_data: &[f32],
+        lang_code: &str,
+        scoring: Scoring,
+    ) -> Result<Transcript> {
+        let started = std::time::Instant::now();
         let (tokens, scores) = self.decode_scored(audio_data, lang_code, scoring)?;
         let text = self
             .tokenizer
@@ -1094,18 +1281,26 @@ fn warm_marker(model: &str) -> Option<PathBuf> {
     })
 }
 
-/// Writes `marker`, if there is one, recording a finished warm-up.
-fn mark_warm(marker: Option<&Path>) {
+/// Writes `marker`, if there is one, recording a finished warm-up, and in
+/// it what its first clip took the pools, `chunk_bytes`, where it measured
+/// that (see [`VoxtralEngine::chunk_bytes`]).
+fn mark_warm(marker: Option<&Path>, chunk_bytes: Option<u64>) {
     let Some(marker) = marker else {
         return;
     };
+    let contents = chunk_bytes.map_or_else(String::new, |bytes| bytes.to_string());
     let written = marker
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(marker, b""));
+        .and_then(|()| std::fs::write(marker, contents));
     if let Err(e) = written {
         warn!("could not mark {} warm: {e}", marker.display());
     }
+}
+
+/// What a marker [`mark_warm`] wrote says the first clip took the pools.
+fn read_chunk_bytes(marker: &Path) -> Option<u64> {
+    std::fs::read_to_string(marker).ok()?.trim().parse().ok()
 }
 
 /// Stops a [`Tracker`] when dropped.
@@ -1305,6 +1500,53 @@ mod tests {
                 "a clip of {blocks} blocks runs at buckets the warm-up does not"
             );
         }
+    }
+
+    /// A clip's estimate grows with its prompt's bucket: two chunks double
+    /// one's, three to five share a bucket, six double that.
+    #[test]
+    fn a_clip_is_sized_by_its_prompts_bucket() {
+        let one = 1 << 30;
+        let sized: Vec<u64> = (1..=6)
+            .map(|c| clip_bytes(one, c, 375) / (one / 2))
+            .collect();
+        assert_eq!(sized, [3, 6, 12, 12, 12, 24]);
+    }
+
+    fn transcript(text: &str, scored: bool) -> Transcript {
+        let pieces = vec![format!(" {text}")];
+        let tokens = vec![words::ScoredToken {
+            prob: 0.5,
+            punctuation: false,
+            alternatives: Vec::new(),
+        }];
+        Transcript {
+            text: text.to_string(),
+            scored: scored.then(|| {
+                words::Scored::from_pieces(&pieces, tokens)
+                    .after_deletions(text)
+                    .unwrap()
+            }),
+        }
+    }
+
+    #[test]
+    fn pieces_join_into_one_transcript() {
+        let joined = Transcript::joined(vec![
+            transcript("one", true),
+            transcript("", false),
+            transcript("two", true),
+        ]);
+        assert_eq!(joined.text, "one two");
+        let words = joined.scored.unwrap().words(false).unwrap();
+        assert_eq!(words.len(), 2);
+        // A piece without its words leaves the whole without them.
+        let joined = Transcript::joined(vec![transcript("one", true), transcript("two", false)]);
+        assert_eq!(joined.text, "one two");
+        assert!(joined.scored.is_none());
+        // One piece is the transcript as it was.
+        let one = Transcript::joined(vec![transcript("one", false)]);
+        assert_eq!(one.text, "one");
     }
 
     #[test]
