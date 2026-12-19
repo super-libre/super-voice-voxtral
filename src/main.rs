@@ -124,8 +124,20 @@ fn backend_var(name: &str) -> Option<std::ffi::OsString> {
     })
 }
 
+fn main() -> anyhow::Result<()> {
+    // CubeCL keeps the machine code of every kernel in its own cache, so the
+    // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
+    // A value the environment already sets wins.
+    if cfg!(feature = "cuda") && std::env::var_os("CUDA_CACHE_DISABLE").is_none() {
+        // Safety: no other thread exists yet; the runtime starts in `run`.
+        unsafe { std::env::set_var("CUDA_CACHE_DISABLE", "1") };
+    }
+    run()
+}
+
+/// The backend itself, on Tokio's runtime.
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     // Asked by `just stage`, for the `build.json` it writes beside the binary.
     if std::env::args_os()
         .nth(1)
