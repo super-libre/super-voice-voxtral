@@ -1,0 +1,103 @@
+Super Voice — Voxtral backend
+Copyright (C) 2026 Jorge Menjivar <jorge@menjivar.ai>
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE for the full text.
+
+This backend derives from the third-party work below. Apart from the mel
+filter bank named under candle, nothing in this list is redistributed in this
+repository or in its release archives: the inference framework is compiled in
+from pinned dependencies, and the weights are downloaded by the Super Voice
+daemon on the user's machine.
+
+
+## candle — MIT / Apache-2.0
+
+Copyright (c) 2023 The candle contributors. https://github.com/huggingface/candle
+
+`src/voxtral` is a port to Burn of `candle_transformers::models::voxtral` at
+https://github.com/jorge-menjivar/candle revision eef47d5, which this backend
+ran before the port, checked against it layer by layer (`src/voxtral/parity.rs`
+and `parity/`). The 128-bin mel filter bank `src/data/melfilters128.bytes` is
+candle's Whisper example's.
+
+
+## whisper.cpp — MIT
+
+Copyright (c) 2023-2024 The ggml authors. https://github.com/ggml-org/whisper.cpp
+
+`src/voxtral/audio.rs` computes the log-mel spectrogram with whisper.cpp's
+algorithm, as candle's Voxtral does, operation for operation.
+
+
+## transformers — Apache-2.0
+
+Copyright (c) 2018 The Hugging Face team. https://github.com/huggingface/transformers
+
+`src/voxtral/realtime` is a port to Burn of `transformers`' `voxtral_realtime`
+model (version 5.15), checked against it (`parity/`). `VOXTRAL_MEL=hf` computes
+the features as its feature extractor does.
+
+
+## mistral-common — Apache-2.0
+
+Copyright (c) Mistral AI. https://github.com/mistralai/mistral-common
+
+The transcription prompt, and the Realtime model's audio padding and prompt,
+follow `mistral-common`'s audio encoder (version 1.11). The tokenizer is read
+from the `tekken.json` the manifest downloads.
+
+
+## Burn — MIT / Apache-2.0
+
+Copyright (c) 2022 Nathaniel Simard & Burn Framework Contributors.
+https://github.com/tracel-ai/burn
+
+The inference framework, pinned to https://github.com/jorge-menjivar/burn at
+revision b9813dc447c5c0e89a1e871a80c9fdfdb23809d2 (branch `wip/asr-combined`):
+upstream Burn plus the fork's fusion fixes, graph capture and `burn-kquant`,
+which keeps the decoder's projections as Q4_K and Q6_K blocks and reads
+llama.cpp GGUF files. Its quantizer and the Q4_K_M placement follow
+llama.cpp's (MIT, Copyright (c) 2023-2024 The ggml authors,
+https://github.com/ggml-org/llama.cpp). The decoder stack and the checkpoint
+adapter in `src/voxtral` are adapted from that fork's `qwen3-tts` example
+(revision 1e9de733d). The CubeCL and cubek Burn builds against are pinned to
+forks too: https://github.com/jorge-menjivar/cubecl at revision
+d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4 (`wip/cubecl-coal-new`) and
+https://github.com/jorge-menjivar/cubek at revision
+0b1a854ea6a1f41152885ba6041d48024362d361 (`wip/cubek-asr-combined`), both
+MIT / Apache-2.0, Copyright (c) 2022 Nathaniel Simard & CubeCL Framework
+Contributors.
+
+
+## Fetched at runtime, not redistributed here
+
+These are downloaded by the Super Voice daemon on the user's machine before
+first use, under their own terms; no part of them is contained in this
+repository or its release archives.
+
+  * The Voxtral checkpoints this version serves — `Voxtral-Mini-3B-2507`,
+    `Voxtral-Small-24B-2507` and `Voxtral-Mini-4B-Realtime-2602` — from
+    https://huggingface.co/mistralai. Apache-2.0. Copyright Mistral AI. Their
+    configuration and `tekken.json` tokenizer come from Mistral's
+    repositories, and Small 24B's weights as Mistral's safetensors.
+  * Voxtral Mini 3B's weights as llama.cpp GGUF conversions of Mistral's
+    checkpoint by bartowski: the decoder in Q4_K_M, made with an importance
+    matrix, and its `mmproj`, the audio encoder and projector, in bf16
+    (https://huggingface.co/bartowski/mistralai_Voxtral-Mini-3B-2507-GGUF).
+    The model card names no license of its own; Mistral's checkpoint is
+    Apache-2.0.
+  * Voxtral Mini 4B Realtime's weights as llama.cpp GGUF conversions of
+    Mistral's checkpoint, under the same license: the decoder in Q4_K_M by
+    mradermacher
+    (https://huggingface.co/mradermacher/Voxtral-Mini-4B-Realtime-2602-GGUF),
+    and the `mmproj`, the audio encoder and projector, in BF16 by ggml-org
+    (https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF).
+
+
+## Test fixture
+
+`tests/data/jfk.wav` is an excerpt of John F. Kennedy's 1961 inaugural
+address, a work of the United States government and in the public domain.
