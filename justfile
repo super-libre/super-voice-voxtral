@@ -48,13 +48,29 @@ build-metal *args:
     cargo build --release --locked --no-default-features --features metal {{ args }}
 
 # Build, then copy the binary to the entrypoint name `backend.toml` declares, so
-# this directory can be installed with the daemon's Import-from-dir path. Cargo
-# already names the artifact that, and the release workflow tarballs it under the
-# same name, so a local install and a published one stage the same bytes under
-# the same name. Usage: just stage [--no-default-features --features cuda]
+# this directory can be installed in Super Voice with "Install manually" > "Local
+# folder". Cargo already names the artifact that, and the release workflow
+# tarballs it under the same name, so a local install and a published one stage
+# the same bytes under the same name.
+#
+# `build.json` goes beside it and says which of the manifest's accelerators this
+# build has. Super Voice reads it when the directory is installed; without it, it
+# cannot tell, and keeps whichever accelerator was selected before. The staged
+# binary names its own accelerator, so the two cannot disagree. A CUDA build's
+# has no `cuda_major`, which the file may leave out: only the `cudarc` crate deep
+# in the build knows it. The old file goes first, so a stage that fails leaves none.
+# Usage: just stage [--no-default-features --features cuda]
 stage *args: (build-release args)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f build.json
     cp target/release/super-voice-backend-voxtral super-voice-backend-voxtral
-    @echo "staged super-voice-backend-voxtral — this directory is now installable with Import from dir"
+    accel="$(./super-voice-backend-voxtral --built-for)"
+    target="$(rustc --print host-tuple)"
+    : "${accel:?the staged binary named no accelerator}" "${target:?rustc named no host target}"
+    trap 'rm -f build.json' ERR
+    printf '{ "target": "%s", "accel": "%s" }\n' "$target" "$accel" > build.json
+    echo "staged super-voice-backend-voxtral ($accel) — install this directory in Super Voice with Install manually > Local folder"
 
 # Remove build output, the candle reference's included.
 clean:

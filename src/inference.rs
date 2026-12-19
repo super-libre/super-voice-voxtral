@@ -56,7 +56,7 @@ compile_error!(
 /// One build serves one accelerator: Burn's backends are cargo features, and
 /// the asset that carries this binary declares the matching `accel`. Every one
 /// is a GPU; the models are too big for a CPU build to be worth shipping.
-const BUILT_FOR: &str = if cfg!(feature = "cuda") {
+pub const BUILT_FOR: &str = if cfg!(feature = "cuda") {
     "cuda"
 } else if cfg!(feature = "rocm") {
     "rocm"
