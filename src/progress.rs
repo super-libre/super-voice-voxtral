@@ -107,7 +107,7 @@ pub(crate) fn cache_entries() -> u64 {
     burn::cubecl::environment::namespaces()
         .iter()
         .filter(|n| !n.namespace.starts_with("throughput/"))
-        .map(|n| n.entries)
+        .map(|n| n.entry_count)
         .sum()
 }
 

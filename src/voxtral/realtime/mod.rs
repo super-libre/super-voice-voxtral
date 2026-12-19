@@ -41,23 +41,22 @@ pub mod encoder;
 mod parity;
 pub mod stream;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use burn::prelude::*;
 use burn::tensor::DType;
 
+use crate::voxtral::Precision;
+use crate::voxtral::decode::{Scoring, TokenScore, depth_for};
 use crate::voxtral::encoder::Projector;
-use crate::voxtral::model::{LanguageModel, Taps, Zeros, load_shards};
+use crate::voxtral::kquant::{Weights, ZeroBlocks};
+use crate::voxtral::model::{LanguageModel, Taps, Zeros, load_with_blocks};
 use crate::voxtral::realtime::config::RealtimeConfig;
 use crate::voxtral::realtime::decoder::{Decoder, EOS};
 use crate::voxtral::realtime::encoder::AudioEncoder;
 use crate::voxtral::transformer::TransformerState;
-
-/// The key/value caches are sized in steps of this many positions, so that
-/// clips of nearby lengths share one set of decoding kernels.
-const CACHE_GRANULE: usize = 512;
 
 /// The sinusoidal embedding of the delay the decoder is conditioned on,
 /// `(1, 1, dim)`: `cos` of `t * f_k` in the first half and `sin` in the
@@ -108,18 +107,29 @@ pub struct VoxtralRealtime {
 
 impl VoxtralRealtime {
     /// Build the model and fill it from the checkpoint's shards, casting every
-    /// weight to `dtype`. `read` counts the checkpoint's bytes as they are
-    /// read.
+    /// weight to `dtype`, the decoder's projections kept as `precision` says;
+    /// see [`crate::voxtral::model::Voxtral::load`]. `read` counts the
+    /// checkpoint's bytes as they are read.
     pub fn load(
         config: &RealtimeConfig,
         shards: &[PathBuf],
         dtype: DType,
         device: &Device,
         read: &Arc<AtomicU64>,
+        precision: Precision,
+        cache_dir: Option<&Path>,
     ) -> Result<Self, String> {
         // The weights go to the persistent pool, as Voxtral's do.
         let model = device.memory_persistent_allocations((), |()| {
-            load_shards(Self::init(config, device), shards, dtype, read)
+            load_with_blocks(
+                |weights| Self::init(config, weights, device),
+                shards,
+                precision,
+                config.text_config.num_hidden_layers,
+                dtype,
+                read,
+                cache_dir,
+            )
         })?;
         Ok(Self {
             model,
@@ -131,8 +141,20 @@ impl VoxtralRealtime {
 
     /// The model `config` describes with every weight zero, in `dtype`; see
     /// [`crate::voxtral::model::Voxtral::zeroed`].
-    pub fn zeroed(config: &RealtimeConfig, dtype: DType, device: &Device) -> Self {
-        let model = Self::init(config, device).map(&mut Zeros { dtype });
+    pub fn zeroed(
+        config: &RealtimeConfig,
+        dtype: DType,
+        precision: Precision,
+        device: &Device,
+    ) -> Self {
+        let placement = precision.placement(config.text_config.num_hidden_layers);
+        let blocks = ZeroBlocks { kind: &placement };
+        let weights = if precision.any_blocks() {
+            Weights::Blocks(&blocks)
+        } else {
+            Weights::Dense
+        };
+        let model = Self::init(config, weights, device).map(&mut Zeros { dtype });
         Self {
             model,
             config: config.clone(),
@@ -141,7 +163,7 @@ impl VoxtralRealtime {
         }
     }
 
-    fn init(config: &RealtimeConfig, device: &Device) -> Model {
+    fn init(config: &RealtimeConfig, weights: Weights<'_>, device: &Device) -> Model {
         Model {
             audio_tower: AudioEncoder::init(&config.audio_config, device),
             multi_modal_projector: Projector::new(
@@ -150,7 +172,7 @@ impl VoxtralRealtime {
                 config.projector_hidden_act,
                 device,
             ),
-            language_model: LanguageModel::init(&config.text_config, device),
+            language_model: LanguageModel::init(&config.text_config, weights, device),
         }
     }
 
@@ -213,6 +235,8 @@ impl VoxtralRealtime {
     /// The steps replay a captured graph, see [`Self::decode_captured`],
     /// unless `forced` or the taps ask for what a graph cannot give: tokens
     /// of the caller's, and the logits of every step.
+    // The parity test decodes without scores.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn generate(
         &self,
         input_ids: &[u32],
@@ -222,6 +246,31 @@ impl VoxtralRealtime {
         limit: Option<usize>,
         taps: &mut Taps,
     ) -> Result<Vec<u32>, String> {
+        self.generate_scored(
+            input_ids,
+            audio,
+            delay_tokens,
+            forced,
+            limit,
+            Scoring::Off,
+            taps,
+        )
+        .map(|(tokens, _)| tokens)
+    }
+
+    /// [`Self::generate`], keeping what `scoring` asks of every token, as
+    /// [`crate::voxtral::model::Voxtral::generate_scored`] does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_scored(
+        &self,
+        input_ids: &[u32],
+        audio: &AudioTokens,
+        delay_tokens: usize,
+        forced: Option<&[u32]>,
+        limit: Option<usize>,
+        scoring: Scoring,
+        taps: &mut Taps,
+    ) -> Result<(Vec<u32>, Vec<TokenScore>), String> {
         let positions = audio.tokens;
         let prompt_len = input_ids.len();
         if prompt_len == 0 || positions <= prompt_len {
@@ -233,7 +282,9 @@ impl VoxtralRealtime {
         let steps = forced.map_or(steps, |f| f.len().min(steps));
         let steps = limit.map_or(steps, |limit| limit.min(steps));
         let lm = &self.model.language_model;
-        let capacity = positions.next_multiple_of(CACHE_GRANULE);
+        // A power of two, the depth of the last step's attention, so that
+        // clips of nearby lengths share one set of decoding kernels.
+        let capacity = depth_for(positions - 1);
         // The audio as long as the caches, so that the row a step adds is
         // looked up in a tensor of the same shape for every clip they fit.
         let audio = {
@@ -263,9 +314,11 @@ impl VoxtralRealtime {
         let logits = lm.logits(hidden.narrow(1, prompt_len - 1, 1));
 
         if forced.is_some() || taps.is_on() {
-            return self.decode_eager(logits, &audio, prompt_len, steps, forced, &mut state, taps);
+            return self
+                .decode_eager(logits, &audio, prompt_len, steps, forced, &mut state, taps)
+                .map(|tokens| (tokens, Vec::new()));
         }
-        self.decode_captured(&logits, audio, prompt_len, steps, state)
+        self.decode_captured(&logits, audio, prompt_len, steps, scoring, state)
     }
 
     /// The steps after the prompt as plain operations, reading each token
@@ -298,11 +351,16 @@ impl VoxtralRealtime {
             if (forced.is_none() && token == EOS) || step + 1 == steps {
                 break;
             }
-            let pos = i64::try_from(prompt_len + step).map_err(|_| "a position past i64")?;
+            let at = prompt_len + step;
+            let pos = i64::try_from(at).map_err(|_| "a position past i64")?;
             let pos = Tensor::<1, Int>::from_data([pos], &self.device);
             let embeds = lm.embed(&[next], &self.device)
                 + audio.clone().select(0, pos.clone()).unsqueeze::<3>();
-            let hidden = lm.model.transformer.forward_at(embeds, &pos, state);
+            let (hidden, kv) = lm
+                .model
+                .transformer
+                .forward_at(embeds, &pos, state, depth_for(at));
+            state.store(kv, pos);
             logits = lm.logits(hidden);
         }
         Ok(tokens)
@@ -321,17 +379,21 @@ impl VoxtralRealtime {
         audio: Tensor<2>,
         prompt_len: usize,
         steps: usize,
+        scoring: Scoring,
         state: TransformerState,
-    ) -> Result<Vec<u32>, String> {
-        let mut decoder = Decoder::new(&self.model.language_model, state, audio, &self.device);
-        if steps > 1 {
-            decoder.capture()?;
-        }
+    ) -> Result<(Vec<u32>, Vec<TokenScore>), String> {
+        let mut decoder = Decoder::new(
+            &self.model.language_model,
+            state,
+            audio,
+            scoring,
+            &self.device,
+        );
         decoder.start(logits, prompt_len - 1);
         for step in 0..steps - 1 {
             decoder.step(prompt_len + step);
         }
-        decoder.read(prompt_len - 1, steps)
+        decoder.read_scored(prompt_len - 1, steps)
     }
 }
 

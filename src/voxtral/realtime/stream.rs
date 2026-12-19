@@ -24,6 +24,7 @@
 use burn::prelude::*;
 
 use crate::voxtral::audio::N_MELS;
+use crate::voxtral::decode::{Scoring, TokenScore};
 use crate::voxtral::realtime::audio::MelStream;
 use crate::voxtral::realtime::config::Streaming;
 use crate::voxtral::realtime::decoder::Decoder;
@@ -56,13 +57,25 @@ pub struct Stream<'m> {
 }
 
 impl VoxtralRealtime {
-    /// A stream decoded with `prompt`, padded as `streaming` says.
-    pub fn stream(&self, prompt: &[u32], streaming: &Streaming) -> Stream<'_> {
-        self.stream_holding(prompt, streaming, FIRST_CAPACITY)
+    /// A stream decoded with `prompt`, padded as `streaming` says, keeping
+    /// what `scoring` asks of every token, for [`Stream::scored_tokens`].
+    pub fn stream_scored(
+        &self,
+        prompt: &[u32],
+        streaming: &Streaming,
+        scoring: Scoring,
+    ) -> Stream<'_> {
+        self.stream_holding(prompt, streaming, FIRST_CAPACITY, scoring)
     }
 
-    /// [`Self::stream`], its decoder holding `capacity` positions at first.
-    fn stream_holding(&self, prompt: &[u32], streaming: &Streaming, capacity: usize) -> Stream<'_> {
+    /// [`Self::stream_scored`], its decoder holding `capacity` positions at first.
+    fn stream_holding(
+        &self,
+        prompt: &[u32],
+        streaming: &Streaming,
+        capacity: usize,
+        scoring: Scoring,
+    ) -> Stream<'_> {
         let text = &self.config.text_config;
         let lm = &self.model.language_model;
         let mut state = TransformerState::new(text, capacity, self.dtype, &self.device);
@@ -82,7 +95,7 @@ impl VoxtralRealtime {
             cache: self.model.audio_tower.cache(self.dtype, &self.device),
             chunk: 0,
             encoded: 0,
-            decoder: Decoder::new(lm, state, audio, &self.device),
+            decoder: Decoder::new(lm, state, audio, scoring, &self.device),
             prefilled: false,
             next: 0,
         }
@@ -103,6 +116,15 @@ impl Stream<'_> {
         self.tokens()
     }
 
+    /// [`Self::tokens`], with their scores as the stream keeps them.
+    pub fn scored_tokens(&self) -> Result<(Vec<u32>, Vec<TokenScore>), String> {
+        if !self.prefilled {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let first = self.prompt.len() - 1;
+        self.decoder.read_scored(first, self.next - first)
+    }
+
     /// The tokens written so far, up to the end-of-sequence token.
     pub fn tokens(&self) -> Result<Vec<u32>, String> {
         if !self.prefilled {
@@ -121,7 +143,7 @@ impl Stream<'_> {
         let ready = self.mel.frames() / 2;
         while ready > self.encoded {
             let start = self.chunk;
-            self.make_room((start + CHUNK_FRAMES) / fold)?;
+            self.make_room((start + CHUNK_FRAMES) / fold);
             let len = 2 * CHUNK_FRAMES + 3;
             let first = isize::try_from(2 * start).map_err(|_| "a frame past isize")? - 3;
             let window = self.mel.window(first, len);
@@ -147,7 +169,6 @@ impl Stream<'_> {
         let prompt_len = self.prompt.len();
         if !self.prefilled && tokens >= prompt_len {
             let logits = self.decoder.prefill(&self.prompt);
-            self.decoder.capture()?;
             self.decoder.start(&logits, prompt_len - 1);
             self.prefilled = true;
             self.next = prompt_len;
@@ -163,7 +184,7 @@ impl Stream<'_> {
             tokens
         };
         while self.next < end {
-            self.make_room(self.next + 1)?;
+            self.make_room(self.next + 1);
             self.decoder.step(self.next);
             self.next += 1;
         }
@@ -172,16 +193,15 @@ impl Stream<'_> {
 
     /// Grows the decoder until it holds `positions`, its last, the captures'
     /// scratch, besides.
-    fn make_room(&mut self, positions: usize) -> Result<(), String> {
+    fn make_room(&mut self, positions: usize) {
         let mut capacity = self.decoder.capacity();
         if positions < capacity {
-            return Ok(());
+            return;
         }
         while positions >= capacity {
             capacity *= 2;
         }
-        let text = &self.model.config.text_config;
-        self.decoder.grow(text, capacity, self.next)
+        self.decoder.grow(capacity);
     }
 }
 
@@ -254,6 +274,8 @@ mod tests {
             DType::F16,
             &device,
             &read,
+            crate::voxtral::Precision::from_env().expect("VOXTRAL_WEIGHTS"),
+            None,
         )
         .expect("loading the weights");
         let filters = mel_filters();
@@ -282,7 +304,12 @@ mod tests {
 
         for piece in [1280, 333, 4000] {
             let started = std::time::Instant::now();
-            let mut stream = model.stream_holding(&prompt, &streaming, 64);
+            let mut stream = model.stream_holding(
+                &prompt,
+                &streaming,
+                64,
+                crate::voxtral::decode::Scoring::Off,
+            );
             let mut previews = 0;
             for samples in samples.chunks(piece) {
                 stream.push(samples, &filters).expect("pushing");

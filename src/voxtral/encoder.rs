@@ -64,8 +64,9 @@ impl EncoderAttention {
             scale: None,
             softcap: None,
             is_causal: false,
+            ..AttentionModuleOptions::default()
         };
-        let out = attention(q, k, v, None, None, options)
+        let out = attention(q, k, v, None, None, None, options)
             .swap_dims(1, 2)
             .reshape([batch, len, self.num_heads * self.head_dim]);
         self.out_proj.forward(out)

@@ -122,7 +122,11 @@ fn layers_match_candle() {
         Ok("f32") | Err(_) => DType::F32,
         Ok(other) => panic!("SUPER_VOICE_PARITY_DTYPE takes f32, bf16 or f16, not {other}"),
     };
-    let strict = dtype == DType::F32;
+    // `VOXTRAL_WEIGHTS` picks the decoder's weights, dense or blocks. Blocks
+    // are not held to candle: the table is the measurement.
+    let precision = crate::voxtral::Precision::from_env().expect("VOXTRAL_WEIGHTS");
+    let blocks = precision.any_blocks();
+    let strict = dtype == DType::F32 && !blocks;
     let bytes = std::fs::read(&reference).expect("reading the candle dump");
     let st = SafeTensors::deserialize(&bytes).expect("parsing the candle dump");
     let baseline_bytes = std::env::var_os("SUPER_VOICE_PARITY_BASELINE")
@@ -163,8 +167,8 @@ fn layers_match_candle() {
     let (device, device_name) = select_device(None);
     let started = std::time::Instant::now();
     let read = std::sync::Arc::default();
-    let model =
-        Voxtral::load(&config, &shards, dtype, &device, &read).expect("loading the weights");
+    let model = Voxtral::load(&config, &shards, dtype, &device, &read, precision, None)
+        .expect("loading the weights");
     eprintln!(
         "loaded on {device_name} in {dtype:?} in {:.1?}",
         started.elapsed()
@@ -235,6 +239,13 @@ fn layers_match_candle() {
         + 1
         + tokens.len();
     assert_eq!(compared, expected, "a tap is missing from one side");
+    if blocks {
+        eprintln!(
+            "{} weights: the tokens are not held to candle's",
+            precision.tag()
+        );
+        return;
+    }
     assert_eq!(ours, tokens, "greedy decoding diverged from candle's");
     if strict {
         assert!(

@@ -57,6 +57,10 @@ struct Token {
     key: Vec<char>,
 }
 
+/// One replacement [`Vocabulary::spell_tracked`] made: the bytes of the text
+/// it replaced, and the bytes of the result it wrote.
+pub type Replacement = (Range<usize>, Range<usize>);
+
 /// The terms of the dictation context in force. Empty when there is none.
 pub struct Vocabulary {
     /// Longest key first, so a term inside another ("Super" in "Super Voice")
@@ -107,8 +111,15 @@ impl Vocabulary {
 
     /// `text` with each term written the way the vocabulary spells it.
     pub fn spell(&self, text: &str) -> String {
+        self.spell_tracked(text).0
+    }
+
+    /// [`Self::spell`], and where it wrote: for each replacement, in order,
+    /// the bytes of `text` it replaced and the bytes of the result it wrote,
+    /// so that per-word scores can follow the edit (see [`crate::words`]).
+    pub fn spell_tracked(&self, text: &str) -> (String, Vec<Replacement>) {
         if self.terms.is_empty() {
-            return text.to_string();
+            return (text.to_string(), Vec::new());
         }
         let tokens = tokens(text);
         let mut taken = vec![false; tokens.len()];
@@ -146,6 +157,7 @@ impl Vocabulary {
 
         edits.sort_by_key(|(span, _)| span.start);
         let mut out = String::with_capacity(text.len());
+        let mut replaced = Vec::with_capacity(edits.len());
         let mut at = 0;
         for (span, term) in edits {
             let core = tokens[span.start].core.start..tokens[span.end - 1].core.end;
@@ -154,11 +166,13 @@ impl Vocabulary {
                 log::debug!("spelling {:?} as {spelling:?}", &text[core.clone()]);
             }
             out.push_str(&text[at..core.start]);
+            let written = out.len()..out.len() + spelling.len();
             out.push_str(spelling);
+            replaced.push((core.clone(), written));
             at = core.end;
         }
         out.push_str(&text[at..]);
-        out
+        (out, replaced)
     }
 
     /// The term a run of untaken words from `start` misspells in its vowels,

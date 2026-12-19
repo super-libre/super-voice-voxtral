@@ -19,6 +19,7 @@ mod progress;
 mod session;
 mod vocabulary;
 mod voxtral;
+mod words;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -423,6 +424,17 @@ struct TranscribeReq {
     sample_rate: Option<u32>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    options: TranscribeOptions,
+}
+
+/// A request's `options`, of which this backend reads `words`: whether to
+/// send per-word confidence, `"none"` (the default), `"scores"` or
+/// `"alternatives"`.
+#[derive(Deserialize, Default)]
+struct TranscribeOptions {
+    #[serde(default)]
+    words: Option<String>,
 }
 
 /// `POST /v1/transcribe`. The transcript is spelled by the vocabulary of the
@@ -451,6 +463,7 @@ async fn transcribe(
     let sample_rate = req.sample_rate.unwrap_or(16000);
     let audio = req.audio_data;
     let language = req.language;
+    let words = words::WordsMode::parse(req.options.words.as_deref());
     let s2 = Arc::clone(&s);
     // The reply goes out before the engine hands its working memory back, which
     // the caller has no reason to wait for. The lock is held until that is done,
@@ -464,7 +477,10 @@ async fn transcribe(
         };
         // Released whether or not the transcription failed: a failed request's
         // memory is just as dead.
-        let _ = reply.send(engine.transcribe(&audio, sample_rate, language.as_deref()));
+        let result = engine
+            .transcribe_with(&audio, sample_rate, language.as_deref(), words)
+            .map(|transcript| (transcript, engine.scorer().to_string()));
+        let _ = reply.send(result);
         engine.release_memory();
     });
     let result = match replied.await {
@@ -476,10 +492,20 @@ async fn transcribe(
             .map(|()| Err(anyhow::anyhow!("the transcription ended without a reply"))),
     };
     match result {
-        Ok(Ok(text)) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "transcription": vocabulary.spell(&text) })),
-        ),
+        Ok(Ok((transcript, scorer))) => {
+            let (text, edits) = vocabulary.spell_tracked(&transcript.text);
+            let mut body = json!({ "status": "success", "transcription": text });
+            // Words follow the spelling, the last edit of the text.
+            let list = transcript
+                .scored
+                .map(|traced| traced.after_replacements(&text, &edits))
+                .and_then(|traced| traced.words(words == words::WordsMode::Alternatives));
+            if let Some(list) = list {
+                body["scorer"] = json!(scorer);
+                body["words"] = json!(list);
+            }
+            (StatusCode::OK, Json(body))
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(

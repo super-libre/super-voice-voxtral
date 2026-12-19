@@ -120,8 +120,16 @@ fn layers_match_transformers() {
     let (device, device_name) = select_device(None);
     let started = std::time::Instant::now();
     let read = std::sync::Arc::default();
-    let model = VoxtralRealtime::load(&config, &[shard], dtype, &device, &read)
-        .expect("loading the weights");
+    let model = VoxtralRealtime::load(
+        &config,
+        &[shard],
+        dtype,
+        &device,
+        &read,
+        crate::voxtral::Precision::from_env().expect("VOXTRAL_WEIGHTS"),
+        None,
+    )
+    .expect("loading the weights");
     eprintln!(
         "loaded on {device_name} in {dtype:?} in {:.1?}",
         started.elapsed()

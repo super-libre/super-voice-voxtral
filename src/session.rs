@@ -26,7 +26,9 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
+use crate::inference::Transcript;
 use crate::vocabulary::Vocabulary;
+use crate::words::WordsMode;
 use crate::{AppState, LoadState};
 
 /// The only rate a session's audio comes at.
@@ -41,7 +43,9 @@ enum Input {
 /// What the model's thread hands back.
 enum Output {
     Preview(String),
-    Done(String),
+    /// The final transcript, traced to its tokens' scores when the session
+    /// asked for words, and the engine's `scorer` id.
+    Done(Transcript, String),
     Error(String),
 }
 
@@ -93,20 +97,20 @@ async fn serve(
         return;
     }
 
-    match started(&mut socket).await {
-        Ok(()) => {}
+    let words = match started(&mut socket).await {
+        Ok(words) => words,
         Err(Some(reason)) => {
             send_error(&mut socket, &reason).await;
             return;
         }
         Err(None) => return,
-    }
+    };
 
     let (input, inputs) = mpsc::channel();
     let (outputs, mut output) = tokio::sync::mpsc::unbounded_channel();
     let worker = {
         let s = Arc::clone(&s);
-        tokio::task::spawn_blocking(move || transcribe(&s, &inputs, &outputs))
+        tokio::task::spawn_blocking(move || transcribe(&s, &inputs, &outputs, words))
     };
     let mut input = Some(input);
     let mut last = String::new();
@@ -151,8 +155,18 @@ async fn serve(
                         }
                     }
                 }
-                Some(Output::Done(text)) => {
-                    let frame = json!({ "type": "done", "transcription": vocabulary.spell(&text) });
+                Some(Output::Done(transcript, scorer)) => {
+                    let (text, edits) = vocabulary.spell_tracked(&transcript.text);
+                    let mut frame = json!({ "type": "done", "transcription": text });
+                    // Words follow the spelling, the last edit of the text.
+                    let scored_words = transcript
+                        .scored
+                        .map(|traced| traced.after_replacements(&text, &edits))
+                        .and_then(|traced| traced.words(words == WordsMode::Alternatives));
+                    if let Some(scored_words) = scored_words {
+                        frame["scorer"] = json!(scorer);
+                        frame["words"] = json!(scored_words);
+                    }
                     let _ = socket.send(Message::Text(frame.to_string().into())).await;
                     let _ = socket.send(Message::Close(None)).await;
                     break;
@@ -179,9 +193,10 @@ async fn serve(
     }
 }
 
-/// Waits for the session's first frame, `start`. An error is the reason to
-/// refuse the session with, or none when the socket closed first.
-async fn started(socket: &mut WebSocket) -> Result<(), Option<String>> {
+/// Waits for the session's first frame, `start`, and returns the words it
+/// asks for. An error is the reason to refuse the session with, or none when
+/// the socket closed first.
+async fn started(socket: &mut WebSocket) -> Result<WordsMode, Option<String>> {
     loop {
         match socket.recv().await {
             Some(Ok(Message::Text(text))) => {
@@ -189,11 +204,12 @@ async fn started(socket: &mut WebSocket) -> Result<(), Option<String>> {
                 if frame.get("type").and_then(Value::as_str) != Some("start") {
                     return Err(Some("the first frame must be `start`".to_string()));
                 }
+                let words = WordsMode::parse(frame.get("words").and_then(Value::as_str));
                 return match frame.get("sample_rate").and_then(Value::as_u64) {
                     Some(rate) if rate != SAMPLE_RATE => Err(Some(format!(
                         "the audio must be at {SAMPLE_RATE} Hz, not {rate}"
                     ))),
-                    _ => Ok(()),
+                    _ => Ok(words),
                 };
             }
             Some(Ok(Message::Binary(_))) => {
@@ -226,6 +242,7 @@ fn transcribe(
     s: &AppState,
     inputs: &mpsc::Receiver<Input>,
     outputs: &tokio::sync::mpsc::UnboundedSender<Output>,
+    words: WordsMode,
 ) {
     let guard = s.engine.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(engine) = guard.as_ref() else {
@@ -233,7 +250,7 @@ fn transcribe(
         return;
     };
     let result = (|| -> anyhow::Result<()> {
-        let mut stream = engine.stream()?;
+        let mut stream = engine.stream_with(words)?;
         let mut last = String::new();
         loop {
             // Everything queued, the first of it waited for.
@@ -262,7 +279,8 @@ fn transcribe(
                 }
             }
             if stop {
-                let _ = outputs.send(Output::Done(stream.finish()?));
+                let scorer = engine.scorer().to_string();
+                let _ = outputs.send(Output::Done(stream.finish_with()?, scorer));
                 return Ok(());
             }
         }

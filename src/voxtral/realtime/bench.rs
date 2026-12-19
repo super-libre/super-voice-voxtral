@@ -38,12 +38,17 @@ fn decoding_step() {
         .map_or(3, |r| r.parse().expect("a number of rounds"));
     let (device, name) = crate::inference::select_device(None);
     let dtype = crate::inference::model_dtype(&device);
-    let model = VoxtralRealtime::zeroed(&config, dtype, &device);
+    let model = VoxtralRealtime::zeroed(
+        &config,
+        dtype,
+        crate::voxtral::Precision::from_env().unwrap(),
+        &device,
+    );
     let lm = &model.model.language_model;
     let text = &config.text_config;
     let hidden = Tensor::<3>::zeros([1, 1, text.hidden_size], (&device, dtype));
     let pos = Tensor::<1, Int>::from_data([100i64], &device);
-    let mut state = TransformerState::new(text, 512, dtype, &device);
+    let state = TransformerState::new(text, 512, dtype, &device);
 
     let time = |label: &str, f: &mut dyn FnMut()| {
         f();
@@ -65,14 +70,16 @@ fn decoding_step() {
             let h = lm
                 .model
                 .transformer
-                .forward_at(hidden.clone(), &pos, &mut state);
+                .forward_at(hidden.clone(), &pos, &state, 512)
+                .0;
             std::hint::black_box(lm.logits(h).argmax(0).into_scalar::<i64>());
         });
         time("step, its token kept on the device", &mut || {
             let h = lm
                 .model
                 .transformer
-                .forward_at(hidden.clone(), &pos, &mut state);
+                .forward_at(hidden.clone(), &pos, &state, 512)
+                .0;
             let token = lm.logits(h).argmax(0);
             std::hint::black_box(lm.model.embed_tokens.forward(token.reshape([1, 1])));
         });
@@ -80,7 +87,8 @@ fn decoding_step() {
             let h = lm
                 .model
                 .transformer
-                .forward_at(hidden.clone(), &pos, &mut state);
+                .forward_at(hidden.clone(), &pos, &state, 512)
+                .0;
             std::hint::black_box(h);
         });
         time("logits and argmax", &mut || {
@@ -99,7 +107,12 @@ fn captured_generate() {
     }
     let (device, _) = crate::inference::select_device(None);
     let dtype = crate::inference::model_dtype(&device);
-    let model = VoxtralRealtime::zeroed(&config, dtype, &device);
+    let model = VoxtralRealtime::zeroed(
+        &config,
+        dtype,
+        crate::voxtral::Precision::from_env().unwrap(),
+        &device,
+    );
     let positions = 148;
     let audio = AudioTokens {
         audio: Tensor::zeros(

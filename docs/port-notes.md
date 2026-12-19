@@ -60,6 +60,76 @@ The backend runs in f16 on every accelerator (`inference::model_dtype`).
   and about 12 µs, the memory-bandwidth limit, with a column-major one, on an
   RTX 3090.
 
+## 4-bit decoder
+
+The text decoder's projections are kept as llama.cpp Q4_K and Q6_K blocks by
+default (`VOXTRAL_WEIGHTS`, see `voxtral::Precision`). The audio encoder and
+the projector stay dense, and so do the embedding, the norms and every
+weight on a device burn-kquant has no kernels for.
+
+- **Placement:** Q4_K_M, as llama.cpp places it. Q6_K goes to the value and
+  down projections of the first and last eighth of the layers and of every
+  third layer between. The head is Q6_K and the rest Q4_K. `VOXTRAL_WEIGHTS`
+  also takes `dense`, a mix name for the decoder (`q4km+` puts Q6_K on every
+  attention and down projection), or `decoder=…,head=…`.
+- **Made at load:** the blocks are quantized from the checkpoint's bf16 on
+  every core with burn-kquant's `loader` feature, then kept in a cache file
+  beside the kernel cache (`<model>-<hash>.blocks`), so only the first load
+  quantizes. The store skips the tensors that became blocks.
+- **The step:** a decoding step is a few launches a layer:
+  - one `rms_norm`;
+  - one matvec over the fused query, key and value blocks when they are of
+    one kind, or else over query and key fused and value apart;
+  - one `rotary_encoding` over the query and key heads;
+  - attention over the cache with the step's own key and value appended;
+  - the output matvec;
+  - a fused gate and up matvec, and a gated down matvec.
+
+  Mistral has no query and key norm, so Qwen3's fused `norm_rope` does not
+  apply.
+- **Prefill** dequantizes each block matrix and multiplies densely.
+- **Captured, pipelined decode** (`src/voxtral/decode.rs`), shared with
+  Voxtral Realtime:
+  - The cache is sized up front (`RESERVED_POSITIONS`).
+  - There is one graph per depth, the depths being powers of two from 256.
+  - Each step is queued before the host has read the step before it, which
+    feeds the next step its token on the device.
+  - The cache lives on in the engine between requests. The graphs are made
+    per request, because they are not `Send`.
+
+Measurements against the dense build: `voxtral-port-results/results.md` in
+the stack patches.
+
+## Word confidence
+
+`options.words` (`"scores"` or `"alternatives"`) on `POST /v1/transcribe`,
+or `words` on a realtime session's `start` frame, adds `scorer` and `words` to
+the response or the `done` frame, as the confidence contract draft lays out.
+
+- **Score:** a word's score is the probability of its least likely token
+  (`token_min`), punctuation-only tokens left out.
+- **Computed on the device:** each step computes its choice's probability
+  from the logits it already has, as `1 / Σ exp(logit − max)`, in f32. With
+  alternatives, it also takes `topk(4)` and their probabilities. The step
+  writes these into small buffers by position, read once at the end. The
+  vocabulary's logits are never read back.
+- **Off by default:** a request that asks for no words captures the plain
+  step and pays nothing.
+- **Scorer id:** `q4km.token_min` for the default 4-bit build and
+  `f16.token_min` for the dense one. A 4-bit softmax is not the dense one,
+  so each needs its own calibration curve.
+- **Tracing words through the text's edits:** each character of the decoded
+  text is traced to the tokens that wrote it, through the clean-up (which
+  only deletes) and the vocabulary's respelling (`Vocabulary::spell_tracked`
+  reports its replacements). A respelled run takes the minimum of the words
+  it merged.
+- **Alternatives:** the likeliest other tokens where the word's first word
+  token was chosen. They are often word pieces, not whole words, since no
+  extra decoding finishes them (`DESIGN.md` 5.9, option 1).
+- **Cost of alternatives:** Burn's `topk` sorts the whole 131,072-entry
+  vocabulary every step. The overhead measured on wukong is in `results.md`.
+  A cubek top-k routine would make it cheap.
+
 ## Kernel cache and load progress
 
 The warm-up's progress is measured in kernel-cache entries, against a
@@ -274,17 +344,19 @@ tests there return at once. On the idle RTX 3090:
   of host time, a reduction about 16 µs. Sampled with gdb, the fusion thread
   was busy in every sample and the main thread waited on it; the GPU, which
   needs about 8 ms for a step's 6 GB of weights, waited on both.
-- **Captured.** `VoxtralRealtime::decode_captured` captures the step once per
-  transcription with `burn::tensor::capture` and replays it, one driver call a
-  step, as the fork's `qwen3-tts` example does its talker's. The step was
-  already one computation at every position (the position a device tensor,
-  the caches preallocated and masked), so the capture only needed the token
-  fed back on the device: the step ends by writing its argmax into the buffer
-  the next one reads and into a buffer of every token by position, which the
-  host reads once, after the last step. The model writes the end-of-sequence
+- **Captured.** The step is captured once per depth with
+  `burn::tensor::capture` and replayed, one driver call a step
+  (`src/voxtral/decode.rs`, shared with Voxtral Mini). On the synced stack
+  Burn writes nothing in place while it captures, so a captured step only
+  reads the cache: it attends over the cache plus its own key and value
+  (`AttentionCache` with appended keys) and returns them with its argmax.
+  The host stores them after the replay with an in-place `select_assign`,
+  together with the token, in a buffer of every token by position that it
+  reads once, after the last step. The model writes the end-of-sequence
   token, if at all, at the end of the audio, so nothing is lost by not
-  stopping there; what follows it is dropped. The capture costs 70–100 ms a
-  transcription, the warm-up included. `just parity-realtime` holds the
+  stopping there; what follows it is dropped. Depths are powers of two from
+  256, so a capture covers every position up to its depth, and a stream
+  that outgrows one captures the next. `just parity-realtime` holds the
   captured tokens to the reference's as well.
 - **Reading each token back** cost 2.5 ms a step: the read drains the queue
   and the GPU idles until the next step is queued. An earlier measurement put

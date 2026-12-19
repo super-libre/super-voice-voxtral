@@ -71,8 +71,9 @@ impl Attention {
             scale: None,
             softcap: None,
             is_causal: false,
+            ..AttentionModuleOptions::default()
         };
-        let out = attention(q, k, v, Some(mask.clone()), None, options)
+        let out = attention(q, k, v, Some(mask.clone()), None, None, options)
             .swap_dims(1, 2)
             .reshape([blocks, len, self.num_heads * self.head_dim]);
         self.o_proj.forward(out)
@@ -106,8 +107,9 @@ impl Attention {
             scale: None,
             softcap: None,
             is_causal: false,
+            ..AttentionModuleOptions::default()
         };
-        let out = attention(q, keys, values, Some(mask.clone()), None, options)
+        let out = attention(q, keys, values, Some(mask.clone()), None, None, options)
             .swap_dims(1, 2)
             .reshape([batch, len, self.num_heads * self.head_dim]);
         (self.o_proj.forward(out), (k, v))
