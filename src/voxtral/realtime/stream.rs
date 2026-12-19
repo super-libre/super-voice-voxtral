@@ -268,9 +268,19 @@ mod tests {
         let prompt = realtime_prompt(&tokenizer, &streaming).expect("the prompt");
         let (device, _) = select_device(None);
         let read = std::sync::Arc::default();
+        // The GGUF files, where the directory has them, or the checkpoint.
+        let mut weights: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("the model directory")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+            .collect();
+        weights.sort();
+        if weights.is_empty() {
+            weights.push(dir.join("model.safetensors"));
+        }
         let model = VoxtralRealtime::load(
             &config,
-            &[dir.join("model.safetensors")],
+            &weights,
             DType::F16,
             &device,
             &read,

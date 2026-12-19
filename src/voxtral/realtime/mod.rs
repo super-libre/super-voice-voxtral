@@ -121,6 +121,25 @@ impl VoxtralRealtime {
     ) -> Result<Self, String> {
         // The weights go to the persistent pool, as Voxtral's do.
         let model = device.memory_persistent_allocations((), |()| {
+            if crate::voxtral::gguf::is_gguf(shards) {
+                let text = &config.text_config;
+                let layout = crate::voxtral::gguf::Layout {
+                    family: crate::voxtral::gguf::Family::Realtime,
+                    heads: text.num_attention_heads,
+                    kv_heads: text.num_key_value_heads,
+                    audio_heads: config.audio_config.num_attention_heads,
+                    audio_kv_heads: config.audio_config.num_key_value_heads,
+                };
+                return crate::voxtral::gguf::load(
+                    |weights| Self::init(config, weights, device),
+                    shards,
+                    layout,
+                    precision,
+                    text.num_hidden_layers,
+                    dtype,
+                    read,
+                );
+            }
             load_with_blocks(
                 |weights| Self::init(config, weights, device),
                 shards,

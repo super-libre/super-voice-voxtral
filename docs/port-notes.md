@@ -87,7 +87,10 @@ weight on a device burn-kquant has no kernels for.
 
   Mistral has no query and key norm, so Qwen3's fused `norm_rope` does not
   apply.
-- **Prefill** dequantizes each block matrix and multiplies densely.
+- **Prefill** multiplies its rows by the blocks with `burn_kquant::matmul`,
+  cubek's product by k-quant blocks, which decodes them a stage at a time
+  beside the activations. `VOXTRAL_PREFILL=unpack` dequantizes each block
+  matrix and multiplies densely instead, as before.
 - **Captured, pipelined decode** (`src/voxtral/decode.rs`), shared with
   Voxtral Realtime:
   - The cache is sized up front (`RESERVED_POSITIONS`).
@@ -99,6 +102,41 @@ weight on a device burn-kquant has no kernels for.
 
 Measurements against the dense build: `voxtral-port-results/results.md` in
 the stack patches.
+
+## GGUF weights
+
+Voxtral Mini 3B and Mini 4B Realtime download published llama.cpp GGUF
+files (`backend.toml`), and `src/voxtral/gguf.rs` loads them with
+burn-kquant's `gguf` reader. A model directory holding any `.gguf` file is
+read as GGUF; one with only safetensors still loads as before, with the
+blocks made at load.
+
+- **Files:** the text model as a `Q4_K_M` file and the audio tower with its
+  projector as the `mmproj` beside it, in bf16. Mini 3B's are bartowski's
+  (made with an importance matrix), Realtime's mradermacher's text file and
+  ggml-org's `mmproj`. The config and the tokenizer are still Mistral's.
+- **Blocks as the file has them:** every `Q4_K`/`Q6_K` matrix the decoder
+  asks for goes to the GPU repacked, not requantized, and there is no block
+  cache. llama.cpp's `Q4_K_M` mix is the one `q4km` makes, so the kernels
+  and the fused projections are the same; the load logs any matrix placed
+  otherwise. `VOXTRAL_WEIGHTS` names no other mix here: `dense` dequantizes
+  the blocks, anything else is the file's placement.
+- **Query and key rows:** llama.cpp's converter interleaves each head's two
+  halves of the decoder's query and key rows, and of Realtime's encoder's
+  query and key weights and query bias, for its own RoPE. The load puts them
+  back in rotate-half order on the file's bytes: whole rows move, and a
+  k-quant row is whole blocks. Mini 3B's Whisper encoder has no rotary
+  positions and is read as stored.
+- **Dense tensors:** the rest is dequantized into the compute type as it is
+  applied, under the checkpoint's names: the token embedding (`Q4_K` in Mini
+  3B's file, `Q6_K` in Realtime's, tied to its head), Realtime's
+  `ada_rms_norm` (`Q4_K` and `Q5_0`), the norms, and the whole `mmproj`.
+  Convolution biases come as `[n, 1]` and are flattened.
+- **Scorer id:** `gguf-q4km.token_min`. The blocks are the file's quantizer's,
+  with an importance matrix for Mini 3B, so the scores need their own
+  calibration curve.
+- **CPU check:** the `flex` feature builds Burn's CPU backend, every weight
+  dense, to check a file's weights where no GPU is free. It is not shipped.
 
 ## Word confidence
 
@@ -272,9 +310,27 @@ From Burn `1e9de733` (`qwen3-tts`) and CubeCL `46f7861b`
 - `post_process_transcription` is the candle backend's, verbatim.
 - `lang:en` encodes to `[9909, 1058, 1262]`, the ids the candle backend
   hard-coded. The whole prompt matches the one it built, id for id.
-- The log-mel features are bit-for-bit what the candle backend sent the model,
-  including the two choices that differ from the Hugging Face feature
-  extractor (see `voxtral::audio`).
+- Each log-mel frame is bit-for-bit what the candle backend computed,
+  including its framing and mirrored power, which differ from the Hugging
+  Face feature extractor (see `voxtral::audio`). The chunks are not: candle
+  appends whisper.cpp's extra half chunk of silence, which makes a clip under
+  30 seconds two chunks, 750 audio tokens. The port cuts whole 30-second
+  chunks, one for such a clip, as Hugging Face, mistral-common, vLLM and
+  llama.cpp do: `VOXTRAL_CHUNKING=fit`, the default. `VOXTRAL_CHUNKING=padded`
+  brings candle's two back (`candle` is still read as an alias); the
+  layer-by-layer parity test always uses them.
+- **One chunk, measured** (Mini 3B GGUF, AMD BC-250, 200 LibriSpeech
+  test-clean clips): time to first text 4.51 s → 1.70 s, the request 4.82 s
+  → 2.01 s (medians), and WER 2.45% → 2.50%, no significant difference
+  (McNemar p = 1.0). The model writes more transcripts all lower case and
+  without punctuation, though: 42 of the 200 clips, against 26 with two
+  chunks (no clip the other way). The normalized WER does not see it.
+- `VOXTRAL_MEL=hf` frames as Hugging Face's `WhisperFeatureExtractor` does
+  (centred, reflected, each bin's own power; checked against `transformers`
+  to 4e-5). whisper.cpp's frames sit 0.075 above them on average. With one
+  chunk it measured WER 2.28% on the same clips, not a significant
+  difference from either (p ≥ 0.29), and 47 plain transcripts. It is not the
+  default.
 - The candle port read `tie_word_embeddings` out of the `attention_bias` key;
   this port reads each from its own.
 

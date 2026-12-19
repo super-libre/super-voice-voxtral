@@ -28,6 +28,7 @@ pub mod audio;
 pub mod config;
 pub mod decode;
 pub mod encoder;
+pub mod gguf;
 pub mod kquant;
 pub mod model;
 #[cfg(test)]

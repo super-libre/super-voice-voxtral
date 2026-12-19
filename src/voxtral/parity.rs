@@ -27,8 +27,10 @@
 //! in f16 — and adds its distance from the f32 reference to every row. A port
 //! drifting further than that is doing something candle does not.
 //!
-//! The features are compared on their own first; the model is then fed
-//! candle's, so the comparison starts from identical input. From there each
+//! The features are compared on their own first, cut into chunks as candle
+//! cuts them ([`audio::Chunking::Padded`]: two chunks for a clip under 30
+//! seconds, where the engine by default gives one); the model is then fed candle's,
+//! so the comparison starts from identical input. From there each
 //! layer reads the port's own output of the layer before, so the error at a
 //! layer is what it adds plus everything carried in — the table shows how it
 //! grows with depth. The decoding steps are teacher-forced with candle's
@@ -135,9 +137,16 @@ fn layers_match_candle() {
         .as_deref()
         .map(|bytes| SafeTensors::deserialize(bytes).expect("parsing the baseline dump"));
 
-    // The features, from the same samples candle was given.
+    // The features, from the same samples candle was given, framed and cut
+    // as candle does: whisper.cpp's frames and its extra half chunk (the
+    // padded chunking), whatever `VOXTRAL_MEL` and `VOXTRAL_CHUNKING` say.
     let (_, samples) = f32s(&st, "audio");
-    let ours = audio::extract_features(&samples, &audio::mel_filters());
+    let ours = audio::extract_features_with(
+        &samples,
+        &audio::mel_filters(),
+        audio::Chunking::Padded,
+        audio::Framing::WhisperCpp,
+    );
     let (mel_shape, mel) = f32s(&st, "mel");
     assert_eq!(ours.chunks, mel_shape[0], "chunk count");
     let features = diff(&ours.data, &mel);

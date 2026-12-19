@@ -334,6 +334,25 @@ impl Voxtral {
         // with the activations, and those pools keep whatever the worst
         // moment of a workload asked for.
         let model = device.memory_persistent_allocations((), |()| {
+            if crate::voxtral::gguf::is_gguf(shards) {
+                let text = &config.text_config;
+                let layout = crate::voxtral::gguf::Layout {
+                    family: crate::voxtral::gguf::Family::Mini,
+                    heads: text.num_attention_heads,
+                    kv_heads: text.num_key_value_heads,
+                    audio_heads: config.audio_config.num_attention_heads,
+                    audio_kv_heads: config.audio_config.num_attention_heads,
+                };
+                return crate::voxtral::gguf::load(
+                    |weights| Self::init(config, weights, device),
+                    shards,
+                    layout,
+                    precision,
+                    text.num_hidden_layers,
+                    dtype,
+                    read,
+                );
+            }
             load_with_blocks(
                 |weights| Self::init(config, weights, device),
                 shards,
@@ -800,8 +819,18 @@ mod tests {
         let mut shards: Vec<PathBuf> = std::fs::read_dir(&dir)
             .expect("model dir")
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e == "safetensors" || e == "gguf")
+            })
             .collect();
+        // GGUF files, where the directory has any, as the engine takes them.
+        if shards
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "gguf"))
+        {
+            shards.retain(|p| p.extension().is_some_and(|e| e == "gguf"));
+        }
         shards.sort();
         let (device, _) = select_device(None);
         let dtype = model_dtype(&device);

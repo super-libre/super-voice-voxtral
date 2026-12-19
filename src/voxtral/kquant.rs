@@ -7,9 +7,12 @@
 //!
 //! - one row times a matrix's transpose reads each block once and unpacks it
 //!   in registers, so a step reads about a third of the bytes it read in f16;
-//! - a prefill unpacks one projection at a time into a scratch matrix that
-//!   the tuned matmul then multiplies, so prompts run at the speed they ran in
-//!   f16.
+//! - a prefill multiplies its rows by the blocks with cubek's product by
+//!   k-quant blocks (`burn_kquant::matmul`), which decodes them a stage at a
+//!   time beside the activations rather than unpacking the whole matrix.
+//!   `VOXTRAL_PREFILL=unpack` keeps the earlier prefill instead: one
+//!   projection at a time unpacked into a scratch matrix that the tuned
+//!   matmul then multiplies (see [`Prefill`]).
 //!
 //! The blocks are made as the weights are read, by `burn-kquant`'s loader
 //! (see [`super::precision`]): its quantizer is llama.cpp's reference one, so
@@ -191,6 +194,8 @@ impl QLinear {
         let xs = xs.reshape([rows, self.d_input]);
         let out = if rows == 1 {
             burn_kquant::matvec(xs, blocks.val(), self.d_output)
+        } else if Prefill::get() == Prefill::Matmul {
+            burn_kquant::matmul(xs, blocks.val(), self.d_output)
         } else {
             // A prefill: the whole matrix, unpacked into a scratch the matmul
             // reads column-major, as it reads a dense weight on a GPU.
@@ -222,8 +227,9 @@ impl QLinear {
 /// Bias-free projections of one input whose weights are blocks of one kind,
 /// kept as one matrix, their rows one after the other: a decoding step runs
 /// one matvec for all of them, and each output row is computed exactly as its
-/// own layer computes it. A prefill unpacks and multiplies each projection on
-/// its own, as [`QLinear`] does.
+/// own layer computes it. A prefill multiplies by all of them at once too;
+/// with [`Prefill::Unpack`], it unpacks and multiplies each projection on its
+/// own.
 #[derive(Module, Debug)]
 pub struct QFused {
     blocks: Param<Tensor<1, Int>>,
@@ -305,6 +311,19 @@ impl QFused {
                 })
                 .collect();
         }
+        if Prefill::get() == Prefill::Matmul {
+            let out = burn_kquant::matmul(xs, self.blocks.val(), total);
+            let mut start = 0;
+            return self
+                .parts
+                .iter()
+                .map(|&width| {
+                    let part = out.clone().narrow(1, start, width).reshape(shape(width));
+                    start += width;
+                    part
+                })
+                .collect();
+        }
         let words_per_row = self.blocks.val().dims()[0] / total;
         let dtype = xs.dtype();
         let mut start = 0;
@@ -320,5 +339,35 @@ impl QFused {
                 xs.clone().matmul(weight.transpose()).reshape(shape(width))
             })
             .collect()
+    }
+}
+
+/// How a prefill, more than one row, multiplies by the blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefill {
+    /// `burn_kquant::matmul`: cubek's product by the blocks, which decodes
+    /// them a stage at a time into shared memory beside the activations. Up
+    /// to 8 rows it unpacks instead, which is the faster there.
+    Matmul,
+    /// The whole matrix unpacked into a scratch in the activations' type, then
+    /// Burn's tuned matmul: the prefill before the product existed.
+    Unpack,
+}
+
+impl Prefill {
+    /// What `VOXTRAL_PREFILL` says, `matmul` or `unpack`; [`Self::Matmul`]
+    /// when it is unset or says neither. Read once.
+    pub fn get() -> Self {
+        static PREFILL: std::sync::OnceLock<Prefill> = std::sync::OnceLock::new();
+        *PREFILL.get_or_init(
+            || match std::env::var("VOXTRAL_PREFILL").as_deref().map(str::trim) {
+                Ok("unpack") => Self::Unpack,
+                Ok("" | "matmul") | Err(_) => Self::Matmul,
+                Ok(other) => {
+                    log::warn!("VOXTRAL_PREFILL={other:?} names no prefill; using matmul");
+                    Self::Matmul
+                }
+            },
+        )
     }
 }

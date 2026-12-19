@@ -44,9 +44,12 @@ const TRANSCRIBE: u32 = 34;
     feature = "cuda",
     feature = "rocm",
     feature = "vulkan",
-    feature = "metal"
+    feature = "metal",
+    feature = "flex"
 )))]
-compile_error!("build with one accelerator: `cuda`, `rocm`, `vulkan` or `metal`");
+compile_error!(
+    "build with one accelerator: `cuda`, `rocm`, `vulkan` or `metal` (or `flex`, the CPU)"
+);
 
 /// The accelerator this build was compiled for, as the manifest names it.
 ///
@@ -59,6 +62,8 @@ const BUILT_FOR: &str = if cfg!(feature = "cuda") {
     "rocm"
 } else if cfg!(feature = "vulkan") {
     "vulkan"
+} else if cfg!(feature = "flex") {
+    "cpu"
 } else {
     "metal"
 };
@@ -129,7 +134,21 @@ pub fn select_device(requested: Option<&str>) -> (Device, &'static str) {
         Device::vulkan(burn::prelude::DeviceKind::DefaultDevice),
         "vulkan",
     );
-    #[cfg(all(not(feature = "cuda"), not(feature = "rocm"), not(feature = "vulkan")))]
+    // Not shipped: the CPU build checks a checkpoint's weights where no GPU
+    // is free, every weight dense.
+    #[cfg(all(
+        not(feature = "cuda"),
+        not(feature = "rocm"),
+        not(feature = "vulkan"),
+        feature = "flex"
+    ))]
+    return (Device::flex(), "cpu");
+    #[cfg(all(
+        not(feature = "cuda"),
+        not(feature = "rocm"),
+        not(feature = "vulkan"),
+        not(feature = "flex")
+    ))]
     (
         Device::metal(burn::prelude::DeviceKind::DefaultDevice),
         "metal",
@@ -478,7 +497,17 @@ impl VoxtralEngine {
             tokenizer,
             mel_filters: audio::mel_filters(),
             device_name,
-            scorer: format!("{}.token_min", precision.scorer_weights(dtype)),
+            // A GGUF's blocks are its quantizer's, often with an importance
+            // matrix, so its scores need a calibration of their own.
+            scorer: format!(
+                "{}{}.token_min",
+                if crate::voxtral::gguf::is_gguf(&files.weights) {
+                    "gguf-"
+                } else {
+                    ""
+                },
+                precision.scorer_weights(dtype)
+            ),
         };
         let step = match phase {
             Phase::InitialSetup => Step::BuildingKernels,
@@ -961,14 +990,27 @@ fn resolve_files(dir: &Path) -> Result<ModelFiles> {
         "tekken.json not found in {}",
         dir.display()
     );
+    // The checkpoint's safetensors, or llama.cpp GGUF files in their place:
+    // the text model and its `mmproj` (see `voxtral::gguf`), which a
+    // directory holding any `.gguf` is taken to be.
     let mut weights = Vec::new();
+    let mut ggufs = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
         let p = entry?.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-            weights.push(p);
+        match p.extension().and_then(|s| s.to_str()) {
+            Some("safetensors") => weights.push(p),
+            Some("gguf") => ggufs.push(p),
+            _ => {}
         }
     }
-    anyhow::ensure!(!weights.is_empty(), "no .safetensors in {}", dir.display());
+    if !ggufs.is_empty() {
+        weights = ggufs;
+    }
+    anyhow::ensure!(
+        !weights.is_empty(),
+        "no .safetensors or .gguf in {}",
+        dir.display()
+    );
     weights.sort();
     Ok(ModelFiles {
         config,
@@ -1054,10 +1096,12 @@ mod tests {
             return;
         };
         let t = Tekkenizer::from_file(&path).expect("load tekken.json");
-        let ids = prompt(&t, 750, 24, "en").unwrap();
+        // One 30-second chunk's 375 audio tokens, what a clip under 30
+        // seconds gets.
+        let ids = prompt(&t, 375, 24, "en").unwrap();
         assert_eq!(&ids[..3], &[1, 3, 25]);
-        assert!(ids[3..753].iter().all(|&id| id == 24));
-        assert_eq!(&ids[753..], &[4, 9909, 1058, 1262, 34]);
+        assert!(ids[3..378].iter().all(|&id| id == 24));
+        assert_eq!(&ids[378..], &[4, 9909, 1058, 1262, 34]);
     }
 
     #[test]
