@@ -86,6 +86,16 @@
     # `ServiceExt::oneshot` for in-process router/handler tests.
     tower = { version = "0.5", features = ["util"] }
 
+# Windows: the test harness creates the backend's pipe and hands it down, as
+# the daemon does.
+[target.'cfg(windows)'.dev-dependencies]
+    windows-sys = { version = "0.61", features = [
+        "Win32_Foundation",
+        "Win32_Security",
+        "Win32_Storage_FileSystem",
+        "Win32_System_Pipes",
+    ] }
+
 # One accelerator per build, as the asset it ships in declares, and every one
 # of them a GPU: the models are too big for a CPU build to be worth shipping,
 # Voxtral Mini's weights alone being 8.7 GiB in bf16. `vulkan` is the default

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Voxtral subprocess backend: serves the Super Voice `/v1` contract over a
-//! pathname Unix socket (`SUPER_VOICE_BACKEND_SOCKET`), loading the model from
+//! pathname Unix socket (`SUPER_VOICE_BACKEND_SOCKET`), or on Windows the
+//! named pipe the daemon hands down (see `transport`), loading the model from
 //! `SUPER_VOICE_BACKEND_DIR/models/<name>`. Self-contained — no Super Voice
 //! deps.
 //!
@@ -17,6 +18,7 @@
 mod inference;
 mod progress;
 mod session;
+mod transport;
 mod vocabulary;
 mod voxtral;
 mod words;
@@ -36,7 +38,6 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
 
 use inference::VoxtralEngine;
 use progress::Report;
@@ -105,7 +106,7 @@ struct AppState {
     session: AtomicBool,
 }
 
-/// Names the Unix socket to bind.
+/// Names the Unix socket to bind, or on Windows the pipe to serve.
 const ENV_SOCKET: &str = "SUPER_VOICE_BACKEND_SOCKET";
 /// Names the backend's own directory.
 const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
@@ -183,15 +184,14 @@ async fn run() -> anyhow::Result<()> {
 
     let app = router(state);
 
-    if let Some(parent) = std::path::Path::new(&socket).parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).with_context(|| format!("bind {socket}"))?;
-    log::info!("voxtral backend serving /v1 on {socket}");
+    let mut listener = transport::Listener::bind(std::path::Path::new(&socket))?;
+    log::info!(
+        "voxtral backend serving /v1 on {}",
+        listener.path().display()
+    );
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = listener.accept().await?;
         let app = app.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);

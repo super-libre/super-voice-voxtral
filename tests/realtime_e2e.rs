@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use common::{Backend, Daemon};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -30,7 +29,7 @@ const MODEL: &str = "voxtral-mini-4b-realtime-2602";
 /// What the daemon sends at a time: 80 ms.
 const PIECE: usize = 1280;
 
-type Socket = WebSocketStream<UnixStream>;
+type Socket = WebSocketStream<common::Stream>;
 
 fn read_wav(path: &Path) -> Vec<i16> {
     let mut reader = hound::WavReader::open(path).expect("open wav");
@@ -47,9 +46,7 @@ fn read_wav(path: &Path) -> Vec<i16> {
 }
 
 async fn connect(backend: &Backend) -> Socket {
-    let stream = UnixStream::connect(backend.socket())
-        .await
-        .expect("connect");
+    let stream = common::connect(backend.socket()).await.expect("connect");
     let mut request = "ws://backend.local/v1/transcribe/realtime"
         .into_client_request()
         .unwrap();

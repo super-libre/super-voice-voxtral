@@ -12,6 +12,9 @@
 # build that kept the default `vulkan` alongside `cuda` would carry two
 # backends.
 
+# Windows has no `sh`: recipes run in cmd there.
+set windows-shell := ["cmd.exe", "/c"]
+
 parity_clip := justfile_directory() / "tests/data/jfk.wav"
 parity_dir := justfile_directory() / "target/parity"
 
