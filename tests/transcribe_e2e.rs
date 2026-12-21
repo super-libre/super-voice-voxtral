@@ -2,14 +2,18 @@
 //! Gated real-model E2E (GPU). Provision `models/<model>` under
 //! SUPER_VOICE_BACKEND_DIR, then run with a GPU build:
 //!   SUPER_VOICE_TEST_VOXTRAL=1 SUPER_VOICE_BACKEND_DIR=<dir> \
-//!   SUPER_VOICE_TEST_AUDIO=<wav> cargo test --release --no-default-features --features cuda \
+//!   [SUPER_VOICE_BACKEND_CACHE_DIR=<kernels>] SUPER_VOICE_TEST_AUDIO=<wav> \
+//!   cargo test --release --no-default-features --features cuda \
 //!     --test transcribe_e2e -- --nocapture
 //! `SUPER_VOICE_TEST_MODEL` names the model, `voxtral-mini-3b-2507` by default.
+//! The backend keeps the kernels it compiles in SUPER_VOICE_BACKEND_CACHE_DIR,
+//! as the daemon has it do, so only the first run with a folder compiles them;
+//! with none, every run does.
 
 #![allow(clippy::doc_markdown)] // env var names in shell-command doc comment
 
 mod common;
-use common::Backend;
+use common::{Backend, Daemon};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -44,12 +48,15 @@ async fn transcribe_real_model() {
         backend_dir.join("models").join(&model).exists(),
         "provision models/{model} under SUPER_VOICE_BACKEND_DIR first"
     );
+    let cache_dir = std::env::var_os("SUPER_VOICE_BACKEND_CACHE_DIR").map(PathBuf::from);
     let audio_path = std::env::var("SUPER_VOICE_TEST_AUDIO").expect("SUPER_VOICE_TEST_AUDIO");
 
-    let backend = Backend::spawn(&backend_dir).await;
+    let backend = Backend::spawn_with(Daemon::SuperVoice, &backend_dir, cache_dir.as_deref()).await;
     assert_eq!(backend.load(&model, "").await, 202);
+    // Long enough for a load that compiles every kernel, as one with no cache
+    // folder does, or the first into an empty one.
     backend
-        .wait_for_state(&["ready"], Duration::from_mins(10))
+        .wait_for_state(&["ready"], Duration::from_mins(20))
         .await;
 
     let (samples, sr) = read_wav_mono_f32(&audio_path);
