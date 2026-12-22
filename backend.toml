@@ -111,10 +111,10 @@
     primary_language = "en"
     supported_languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it"]
     supported_devices = ["gpu"]
-    # Measured from the GGUF files on an AMD BC-250 (Vulkan): 4.6 GB idle and
-    # a 4.9 GB peak while transcribing, 6.6 GB on a first load that compiles
-    # and tunes the kernels. 7 GiB covers that peak with some room and still
-    # fits an 8 GB card.
+    # The process takes the most on a first load, which compiles and tunes the
+    # kernels: from the GGUF files on an RTX 3090, 6.28 GiB with Vulkan and
+    # 6.06 GiB with CUDA. The estimate is the larger plus 10%, rounded up to
+    # 0.1 GiB: 7 GiB, which still fits an 8 GB card.
     estimated_vram_bytes = 7516192768
     processing_interval_ms = 2000
     prepare_files = ["models/voxtral-mini-3b-2507/config.json", "models/voxtral-mini-3b-2507/tekken.json"]
@@ -185,11 +185,10 @@
     primary_language = "en"
     supported_languages = ["en", "es", "fr", "pt", "hi", "de", "nl", "it", "ar", "ru", "zh", "ja", "ko"]
     supported_devices = ["gpu"]
-    # Measured from the GGUF files on an AMD BC-250 (Vulkan): 5.0 GB idle after
-    # a load, 6.6 GB peak on a first load that compiles and tunes the kernels,
-    # 5.1 GB with the kernels cached. 7 GiB covers that peak with some room and
-    # still fits an 8 GB card.
-    estimated_vram_bytes = 7516192768
+    # As for Voxtral Mini 3B: a first load peaks at 6.44 GiB with CUDA and
+    # 6.31 GiB with Vulkan. The larger plus 10%, rounded up to 0.1 GiB, is
+    # 7.1 GiB, which still fits an 8 GB card.
+    estimated_vram_bytes = 7623566950
     processing_interval_ms = 2000
     prepare_files = ["models/voxtral-mini-4b-realtime-2602/config.json", "models/voxtral-mini-4b-realtime-2602/tekken.json"]
     # The weights as published GGUF files, 4.1 GB in place of 8.9 GB:
