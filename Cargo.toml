@@ -22,38 +22,38 @@
     anyhow = "1"
     axum = { version = "0.8", default-features = false, features = ["json", "tokio", "ws"] }
     # The model in `src/voxtral` is written against Burn, pinned by revision to
-    # the fork's `wip/burn-kquant-windows`, which is `wip/asr-combined` plus a
-    # fix that lets the GGUF reader build on Windows. That is the stack the S1,
-    # Qwen TTS and Qwen3-ASR backends run on (upstream Burn plus the fork's fusion fixes and
-    # `burn-kquant`, with the loader that turns safetensors weights into
-    # K-quant blocks as they are read), plus `burn-kquant`'s GGUF reader, its
-    # product of many rows by the blocks, and two commits that let an f16
-    # convolution run as a matmul over its columns. Without those two the
-    # audio encoder's two convolutions run on `conv_direct` wherever there is
-    # no matrix instruction: 1.2 s of every request on an AMD BC-250, against
-    # 12 ms as columns. `burn` has no stability guarantee between revisions
-    # anyway.
+    # the fork's `wip/burn-cold-read-budget`: `wip/asr-combined`, a fix that
+    # lets the GGUF reader build on Windows, and bounds on the GPU memory tuning
+    # takes. That is the stack the S1, Qwen TTS and Qwen3-ASR backends run on
+    # (upstream Burn plus the fork's fusion fixes and `burn-kquant`, with the
+    # loader that turns safetensors weights into K-quant blocks as they are
+    # read), plus `burn-kquant`'s GGUF reader, its product of many rows by the
+    # blocks, and two commits that let an f16 convolution run as a matmul over
+    # its columns. Without those two the audio encoder's two convolutions run on
+    # `conv_direct` wherever there is no matrix instruction: 1.2 s of every
+    # request on an AMD BC-250, against 12 ms as columns. `burn` has no
+    # stability guarantee between revisions anyway.
     #
     # Burn is what buys this backend ROCm and Vulkan, which candle cannot reach
     # at all — CubeCL compiles every kernel at runtime for whatever device it
     # finds, which is also why one build per target covers every GPU generation
     # instead of one per CUDA compute capability.
-    burn = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", features = ["default", "cubecl"] }
+    burn = { git = "https://github.com/jorge-menjivar/burn.git", rev = "85e0b7949942c6b8a4defb4eff22a4500098c393", features = ["default", "cubecl"] }
     # Keeps the decoder's projections as Q4_K and Q6_K blocks on the GPU and
     # computes with them there (`src/voxtral/kquant.rs`), runs the norms as
     # one kernel each, and with its `loader` feature makes the blocks from
     # the checkpoint's bf16 weights at load and caches them; with `gguf` it
     # reads them from a published GGUF instead (`src/voxtral/gguf.rs`). Its
     # features name the backend its kernels run on.
-    burn-kquant = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", default-features = false, features = ["loader", "gguf"] }
+    burn-kquant = { git = "https://github.com/jorge-menjivar/burn.git", rev = "85e0b7949942c6b8a4defb4eff22a4500098c393", default-features = false, features = ["loader", "gguf"] }
     # Declares reads eager around the decode's token read, so that it is
     # copied before the next step is queued (`src/voxtral/model.rs`).
-    burn-std = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", default-features = false, features = ["std"] }
+    burn-std = { git = "https://github.com/jorge-menjivar/burn.git", rev = "85e0b7949942c6b8a4defb4eff22a4500098c393", default-features = false, features = ["std"] }
     # The binary's build ID, which CubeCL keys its compiled kernels on: the
     # warm marker in `inference.rs` goes by the same key. Already in the
     # graph through CubeCL.
     buildid = "1"
-    burn-store = { git = "https://github.com/jorge-menjivar/burn.git", rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6", features = ["std", "safetensors"] }
+    burn-store = { git = "https://github.com/jorge-menjivar/burn.git", rev = "85e0b7949942c6b8a4defb4eff22a4500098c393", features = ["std", "safetensors"] }
     # CubeCL keeps compiled kernels and tuning results on disk only with its
     # `persistence` feature, which Burn leaves to its GPU backends' defaults;
     # asking for it here keeps it on in every build, whatever a backend's
@@ -126,21 +126,26 @@
 [profile.dev.package.gemm-f16]
     opt-level = 1
 
-# The CubeCL and cubek the Burn fork builds against: each one's main plus
-# the fork's branch. A `[patch]` in Burn's own manifest does not reach a
-# build that merely depends on Burn — patches come from the root of the crate
-# being built — so this backend has to repeat them, or it would build a
-# different CubeCL and cubek than the fork was measured on. CubeCL is
-# `wip/cubecl-coal-new`; cubek is `wip/cubek-asr-combined`, which adds to
+# The CubeCL and cubek the Burn fork needs: each one's main plus the fork's
+# branch. A `[patch]` in Burn's own manifest does not reach a build that merely
+# depends on Burn — patches come from the root of the crate being built — so
+# this backend has to name them itself, or it would build upstream's. CubeCL is
+# `wip/pwen-cubecl-pin`; cubek is `wip/cubek-asr-combined`, which adds to
 # `wip/cubek-synced2` an im2col gather that takes f16 and bf16 and the product
 # of many rows by K-quant blocks. See `docs/port-notes.md` for what each fork
 # carries.
+#
+# This CubeCL also keeps a first load's memory close to a later one's. A memory
+# cleanup gives the driver back what tuning left behind: oversized pages, the
+# kernels only a race launched and, on CUDA, the stack they raised. Tuning
+# itself stays within the budgets `src/inference.rs` sets. And CUDA's kernels
+# compile in worker processes (`init_compiler_workers` in `main`).
 [patch."https://github.com/tracel-ai/cubecl"]
-    cubecl = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-common = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+    cubecl = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-common = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
 
 [patch."https://github.com/tracel-ai/cubek"]
     cubek = { git = "https://github.com/jorge-menjivar/cubek", rev = "0b1a854ea6a1f41152885ba6041d48024362d361" }

@@ -56,20 +56,21 @@ Copyright (c) 2022 Nathaniel Simard & Burn Framework Contributors.
 https://github.com/tracel-ai/burn
 
 The inference framework, pinned to https://github.com/jorge-menjivar/burn at
-revision aa8ebc7edc454432fac08dfb1fe80890603800b6 (branch
-`wip/burn-kquant-windows`, which is `wip/asr-combined` plus a fix that lets the
-GGUF reader build on Windows): upstream Burn plus the fork's fusion fixes, graph capture and `burn-kquant`,
-which keeps the decoder's projections as Q4_K and Q6_K blocks and reads
-llama.cpp GGUF files. Its quantizer and the Q4_K_M placement follow
-llama.cpp's (MIT, Copyright (c) 2023-2024 The ggml authors,
+revision 85e0b7949942c6b8a4defb4eff22a4500098c393 (branch
+`wip/burn-cold-read-budget`: `wip/asr-combined`, a fix that lets the GGUF
+reader build on Windows, and bounds on the GPU memory tuning takes): upstream
+Burn plus the fork's fusion fixes, graph capture and `burn-kquant`, which keeps
+the decoder's projections as Q4_K and Q6_K blocks and reads llama.cpp GGUF
+files. Its quantizer and the Q4_K_M placement follow llama.cpp's (MIT,
+Copyright (c) 2023-2024 The ggml authors,
 https://github.com/ggml-org/llama.cpp). The decoder stack and the checkpoint
 adapter in `src/voxtral` are adapted from that fork's `qwen3-tts` example
 (revision 1e9de733d). The CubeCL and cubek Burn builds against are pinned to
 forks too: https://github.com/jorge-menjivar/cubecl at revision
-d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4 (`wip/cubecl-coal-new`) and
+00aa737ae19321519ec3776a1fdb099615db5a1e (`wip/pwen-cubecl-pin`) and
 https://github.com/jorge-menjivar/cubek at revision
-0b1a854ea6a1f41152885ba6041d48024362d361 (`wip/cubek-asr-combined`), both
-MIT / Apache-2.0, Copyright (c) 2022 Nathaniel Simard & CubeCL Framework
+0b1a854ea6a1f41152885ba6041d48024362d361 (`wip/cubek-asr-combined`), both MIT /
+Apache-2.0, Copyright (c) 2022 Nathaniel Simard & CubeCL Framework
 Contributors.
 
 

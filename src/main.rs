@@ -126,6 +126,13 @@ fn backend_var(name: &str) -> Option<std::ffi::OsString> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // CUDA's NVRTC compiles little more than one kernel at a time per process,
+    // so on Linux a first load's kernels compile in worker processes: this same
+    // executable, started again. In a worker this call serves and never
+    // returns, so it comes before anything else runs, writes or spawns. In
+    // builds for other accelerators it does nothing.
+    cubecl::init_compiler_workers();
+
     // CubeCL keeps the machine code of every kernel in its own cache, so the
     // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
     // A value the environment already sets wins.
