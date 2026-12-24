@@ -211,8 +211,9 @@ A first load warms up clips of 1, 2, 3 and 5 chunks. Each new shape is
 tuned: CubeCL benchmarks every candidate kernel at the shape's bucket, and
 the pools keep the pages of all of them until the next cleanup. On an RTX
 3090 with a desktop, Voxtral Small's first CUDA load did not fit: its weights
-take about 17.5 GB, and the clip of 3 chunks, whose prompt is the first in
-the 2048 bucket, pushed the process past 20.6 GB, until the card ran out.
+take about 17.1 GiB, and in the clip of 3 chunks, whose prompt is the first in
+the 2048 bucket, the process was at 20.1 GiB and rising when the test's
+low-memory guard stopped it.
 
 So the warm-up measures as it goes and stops where the card ends:
 
@@ -237,8 +238,8 @@ load, the desktop holding about 1.4 GB:
 
 | Voxtral Small | before | after |
 |---|---|---|
-| first load | killed at 755 s, 20.6 GB and rising, in the clip of 3 chunks | ready in 756 s; clips of 1 and 2 chunks |
-| its peak | over 21.5 GiB when the card has room (21.97 GB in an earlier run) | 19.03 GiB, while the weights load; 18.8 in the warm-up |
+| first load | stopped by the guard at 755 s, in the clip of 3 chunks | ready in 756 s; clips of 1 and 2 chunks |
+| its peak | 20.1 GiB and rising, with 3.3 GiB held by other programs; 21.5 GiB when the guard stopped an earlier run | 19.03 GiB, while the weights load; 18.8 in the warm-up |
 | first request | 4.3 s | 4.6 s |
 | later load | 191–196 s, finishing the tuning; peak 18.9–21.2 GiB | 20 s; peak 17.4 GiB |
 | 125 s clip | | 3 pieces of up to 60 s, 7 errors in 291 words |
