@@ -105,6 +105,34 @@ impl Scored {
         }
     }
 
+    /// The texts of `parts`, one after another with a space between each two,
+    /// every character keeping its tokens: a transcript made in pieces, see
+    /// [`crate::inference::Transcript::joined`].
+    pub fn joined(parts: Vec<Self>) -> Self {
+        let mut text = String::new();
+        let mut origins = Vec::new();
+        let mut tokens = Vec::new();
+        for part in parts {
+            if !text.is_empty() {
+                text.push(' ');
+                origins.push(Vec::new());
+            }
+            let offset = tokens.len();
+            text.push_str(&part.text);
+            origins.extend(
+                part.origins
+                    .into_iter()
+                    .map(|of| of.into_iter().map(|index| index + offset).collect()),
+            );
+            tokens.extend(part.tokens);
+        }
+        Self {
+            text,
+            origins,
+            tokens,
+        }
+    }
+
     /// The same characters after an edit that only deleted some, `edited`:
     /// the clean-up of [`crate::inference`]. `None` when `edited` is not
     /// what deleting characters from this text gives, apart from whitespace.
@@ -372,6 +400,24 @@ mod tests {
         assert_eq!(texts, ["CubeCL", "rocks"]);
         assert!((words[0].score - 0.6).abs() < 1e-6);
         assert!((words[1].score - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn joined_pieces_keep_each_words_own_tokens() {
+        let first = scored(&[" Hello", " there", "."], &[0.9, 0.5, 0.2])
+            .after_deletions("Hello there.")
+            .unwrap();
+        let second = scored(&[" Gen", "eral"], &[0.3, 0.8])
+            .after_deletions("General")
+            .unwrap();
+        let joined = Scored::joined(vec![first, second]);
+        assert_eq!(joined.text, "Hello there. General");
+        let words = joined.words(false).unwrap();
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["Hello", "there.", "General"]);
+        assert!((words[1].score - 0.5).abs() < 1e-6);
+        // The second piece's tokens, not the first's at the same index.
+        assert!((words[2].score - 0.3).abs() < 1e-6);
     }
 
     #[test]

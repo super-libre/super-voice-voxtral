@@ -62,6 +62,7 @@ pub const WARM_UP_CHUNKS: [usize; 4] = [1, 2, 3, 5];
 /// `estimated_vram_bytes` fails where the model fit before: six chunks took
 /// Voxtral Mini to 9 GB against its 7. A request that long needs that memory
 /// whenever it comes, so it may as well tune then too.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const WARM_UP_MAX_CHUNKS: usize = 5;
 
 /// The tokens of a prompt over `chunks` chunks: `<s>[INST][BEGIN_AUDIO]`,
@@ -71,10 +72,11 @@ pub const fn prompt_tokens(chunks: usize, tokens_per_chunk: usize) -> usize {
     3 + chunks * tokens_per_chunk + 1 + 3 + 1
 }
 
-/// The cache depth the warm-up's decoding steps reach: the deepest a clip of
-/// [`WARM_UP_MAX_CHUNKS`] and its longest transcript attend over.
-pub fn warm_up_positions(tokens_per_chunk: usize, max_new_tokens: usize) -> usize {
-    depth_for(prompt_tokens(WARM_UP_MAX_CHUNKS, tokens_per_chunk) + max_new_tokens)
+/// The cache depth a clip of `chunks` chunks and its longest transcript
+/// attend over: what the warm-up's decoding steps reach after its longest
+/// clip, [`WARM_UP_MAX_CHUNKS`] where the device has room for every one.
+pub fn warm_up_positions(chunks: usize, tokens_per_chunk: usize, max_new_tokens: usize) -> usize {
+    depth_for(prompt_tokens(chunks, tokens_per_chunk) + max_new_tokens)
 }
 
 /// The checkpoint's name of the output head's weight.
@@ -478,6 +480,27 @@ impl Voxtral {
 
     pub fn config(&self) -> &VoxtralConfig {
         &self.config
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// The bytes the decoder's cache takes to grow to `positions`, which it
+    /// allocates beside the one it holds: none when it already holds them.
+    pub fn cache_growth(&self, positions: usize) -> u64 {
+        let capacity = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref().map(TransformerState::capacity))
+            .unwrap_or(0);
+        if positions <= capacity {
+            return 0;
+        }
+        let text = &self.config.text_config;
+        let per_position = 2 * text.num_hidden_layers * text.num_key_value_heads * text.head_dim();
+        (positions * per_position * self.dtype.size()) as u64
     }
 
     /// The audio embeddings of `features`: `(chunks * tokens_per_chunk,
@@ -928,7 +951,10 @@ mod tests {
                 "a clip of {chunks} chunks prefills a prompt the warm-up does not"
             );
         }
-        assert_eq!(warm_up_positions(per_chunk, MAX_NEW_TOKENS), 4096);
+        assert_eq!(
+            warm_up_positions(WARM_UP_MAX_CHUNKS, per_chunk, MAX_NEW_TOKENS),
+            4096
+        );
     }
 
     /// The model under `SUPER_VOICE_PARITY_MODEL_DIR`, or Voxtral Mini under

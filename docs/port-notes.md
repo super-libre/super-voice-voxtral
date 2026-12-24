@@ -205,6 +205,72 @@ The warm-up covers clips up to 30 s. The first longer clip after a first load
 compiles and tunes its own shapes: 70–80 s for a 34 s clip on CUDA, about
 23 s on Vulkan, and 15–18 s more than later runs on the BC-250.
 
+## Fitting the first load in the card
+
+A first load warms up clips of 1, 2, 3 and 5 chunks. Each new shape is
+tuned: CubeCL benchmarks every candidate kernel at the shape's bucket, and
+the pools keep the pages of all of them until the next cleanup. On an RTX
+3090 with a desktop, Voxtral Small's first CUDA load did not fit: its weights
+take about 17.1 GiB, and in the clip of 3 chunks, whose prompt is the first in
+the 2048 bucket, the process was at 20.1 GiB and rising when the test's
+low-memory guard stopped it.
+
+So the warm-up measures as it goes and stops where the card ends:
+
+- Before each clip it hands the pools back and reads the free memory
+  (`memory::free`: the driver's figure on CUDA and on Vulkan with
+  `VK_EXT_memory_budget`; otherwise the device's size less what the pools
+  hold).
+- The first clip, of one chunk, is measured: what its pages took.
+- A longer clip is estimated from it (`clip_bytes`): times its prompt
+  bucket's growth, and half again. The warm-up stops before the first clip
+  whose estimate and 1.5 GiB (`HEADROOM_BYTES`) do not fit. The decoding
+  steps past the cache's reserved depth are skipped the same way.
+- The measure is kept in the warm marker, so a later load, which compiles
+  nothing, still knows it.
+
+A request then transcribes its audio in pieces of the most chunks that fit
+the same estimate, the cache's growth for them included, and joins the
+pieces' transcripts. On a card with room, that is one piece.
+
+Measured 2026-12-19 on the RTX 3090, CUDA, one empty kernel cache per first
+load, the desktop holding about 1.4 GB:
+
+| Voxtral Small | before | after |
+|---|---|---|
+| first load | stopped by the guard at 755 s, in the clip of 3 chunks | ready in 756 s; clips of 1 and 2 chunks |
+| its peak | 20.1 GiB and rising, with 3.3 GiB held by other programs; 21.5 GiB when the guard stopped an earlier run | 19.03 GiB, while the weights load; 18.8 in the warm-up |
+| first request | 4.3 s | 4.6 s |
+| later load | 191–196 s, finishing the tuning; peak 18.9–21.2 GiB | 20 s; peak 17.4 GiB |
+| 125 s clip | | 3 pieces of up to 60 s, 7 errors in 291 words |
+
+- The pages grow with the bucket, about linearly: Small's first clip took
+  0.49 GiB and its second 0.96. The estimate for 3 chunks, 2.9 GiB, is half
+  again over that line, which keeps a request's pieces to the clips the
+  warm-up ran. It is high for a later load, which tunes nothing, so a long
+  request there may still be split where it would have fitted.
+- Small's 19.03 GiB peak comes while the weights load, before the warm-up.
+  The warm-up's own peak was 18.8 GiB.
+
+Voxtral Mini and Realtime, against the same runs of the build before:
+
+| | Mini before | Mini after | Realtime before | Realtime after |
+|---|---|---|---|---|
+| first load | 756 s | 713 s, every clip | 641 s | 732 s |
+| its peak | 8.18 GiB | 7.30 GiB | 7.52 GiB | 7.53 GiB |
+| first request (first preview) | 0.77 s | 0.87 s | 10.9 s | 6.8 s |
+| later load | 6.4 s | 5.8 s | 9.0 s | 10.0 s |
+| its peak | 5.14 GiB | 5.12 GiB, 6.34 with the 125 s clip | 5.67 GiB | 5.67 GiB |
+
+- Mini's peak drops because each clip's pages go back before the next clip.
+  Its clips took 0.49, 0.96, 1.44 and 0.19 GiB, for 1, 2, 3 and 5 chunks:
+  the 5-chunk clip shares the 3-chunk clip's tower bucket.
+- Realtime's warm-up is unchanged. Both of its first loads tuned the same 96
+  keys; the later one compiled 599 kernels where the earlier compiled 552,
+  and took 91 s longer.
+- Nothing was tuned after `ready` but one fused matmul at Small's first
+  request, which the build before tuned there as well.
+
 ## Building the kernels before the weights arrive
 
 `POST /v1/prepare` (contract v4) builds the kernels from the two files the
