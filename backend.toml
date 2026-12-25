@@ -15,8 +15,9 @@
     version = "0.3.0"
     kind = "subprocess"
     entrypoint = "super-voice-backend-voxtral"
-    # v5: Voxtral Mini 4B Realtime serves realtime sessions. Super Voice
-    # 0.4.0 is the first daemon to read it.
+    # v5: Voxtral Mini 4B Realtime serves realtime sessions, and every model
+    # reports how sure it is of each word. Super Voice 0.4.0 is the first
+    # daemon to read it.
     contract = "v5"
     # Super STT releases refuse any other product, and Super Voice reads this
     # one as its own.
@@ -101,6 +102,11 @@
 
 [[models]]
     name = "voxtral-mini-3b-2507"
+    # Per-word confidence (`options.words`): the probability of each word's
+    # least likely token under the decoder's softmax, computed on the device
+    # as it decodes, with up to three other whole words the decoder might have
+    # meant.
+    reports_word_confidence = true
     # The user's dictation context. Voxtral's transcription prompt has no place
     # for it, so its vocabulary (`x-voice-vocabulary`) is applied to the
     # transcript: a term written differently, or misspelled in its vowels, is
@@ -130,16 +136,13 @@
         { url = "https://huggingface.co/bartowski/mistralai_Voxtral-Mini-3B-2507-GGUF/resolve/1d0032d997b7f72804d356fc790486e6d697cea5/mmproj-mistralai_Voxtral-Mini-3B-2507-bf16.gguf", destination = "models/voxtral-mini-3b-2507/mmproj-mistralai_Voxtral-Mini-3B-2507-bf16.gguf", sha256 = "38222f144e17d73bafe87b4936e938a6cca867a5b4577548a68b728104c53a2f" },
     ]
 
-    # Per-word confidence (`options.words`): each word scored by its least
-    # likely token (`<weights>.token_min`: `gguf-q4km` for a published
-    # GGUF's blocks, `q4km` for blocks made from safetensors), and its
-    # alternatives the likeliest other tokens where the word
-    # began. No calibration curve yet, so the daemon passes the raw scores on.
-    [models.word_confidence]
-        reports = "alternatives"
-
 [[models]]
     name = "voxtral-small-24b-2507"
+    # Per-word confidence (`options.words`): the probability of each word's
+    # least likely token under the decoder's softmax, computed on the device
+    # as it decodes, with up to three other whole words the decoder might have
+    # meant.
+    reports_word_confidence = true
     # The user's dictation context, applied as Voxtral Mini's is: its
     # vocabulary corrects the transcript, and the prompt is sent and not read.
     accepts_context = true
@@ -163,16 +166,11 @@
         { url = "https://huggingface.co/bartowski/mistralai_Voxtral-Small-24B-2507-GGUF/resolve/c596289d4e0370c44a65cb4add1da125dd0a2342/mmproj-mistralai_Voxtral-Small-24B-2507-bf16.gguf", destination = "models/voxtral-small-24b-2507/mmproj-mistralai_Voxtral-Small-24B-2507-bf16.gguf", sha256 = "ded6ac855e722ed29b81286bbead477edbbfad3aba06e558c9261b699471d113" },
     ]
 
-    # Per-word confidence (`options.words`): each word scored by its least
-    # likely token (`<weights>.token_min`: `gguf-q4km` for a published
-    # GGUF's blocks, `q4km` for blocks made from safetensors), and its
-    # alternatives the likeliest other tokens where the word
-    # began. No calibration curve yet, so the daemon passes the raw scores on.
-    [models.word_confidence]
-        reports = "alternatives"
-
 [[models]]
     name = "voxtral-mini-4b-realtime-2602"
+    # Per-word confidence, as Voxtral Mini's: `options.words` on a transcribe
+    # request, or `words` on a session's `start` frame for its `done` frame.
+    reports_word_confidence = true
     # Mistral's streaming model. The daemon streams a take to it as it
     # records, and it writes each word about half a second after it is said;
     # `POST /v1/transcribe` serves it too, over the whole clip, which is what
@@ -201,8 +199,3 @@
         { url = "https://huggingface.co/mradermacher/Voxtral-Mini-4B-Realtime-2602-GGUF/resolve/912d0b24fde90ee3c24d977ab6bb4b461d65b710/Voxtral-Mini-4B-Realtime-2602.Q4_K_M.gguf", destination = "models/voxtral-mini-4b-realtime-2602/Voxtral-Mini-4B-Realtime-2602.Q4_K_M.gguf", sha256 = "16117646b0c6659ad986018497ed2b53540478e8f61656603c5f3c93f76d9c22" },
         { url = "https://huggingface.co/ggml-org/Voxtral-Mini-4B-Realtime-2602-GGUF/resolve/0b0f7ac97a2bc290053ec2339b70227c59ae6386/mmproj-Voxtral-Mini-4B-Realtime-2602-BF16.gguf", destination = "models/voxtral-mini-4b-realtime-2602/mmproj-Voxtral-Mini-4B-Realtime-2602-BF16.gguf", sha256 = "97520f6b498c9b6fe0963a31ed162845dede1cd0232d6cab139724f556c8abfe" },
     ]
-
-    # Per-word confidence, as Voxtral Mini's: `options.words` on a transcribe
-    # request, or `words` on a session's `start` frame for its `done` frame.
-    [models.word_confidence]
-        reports = "alternatives"

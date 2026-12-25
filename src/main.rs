@@ -458,12 +458,12 @@ struct TranscribeReq {
 }
 
 /// A request's `options`, of which this backend reads `words`: whether to
-/// send per-word confidence, `"none"` (the default), `"scores"` or
-/// `"alternatives"`.
+/// send per-word confidence, only when `true` (see [`words::wanted`]). Any
+/// JSON value is read, so that no value of it fails the request.
 #[derive(Deserialize, Default)]
 struct TranscribeOptions {
     #[serde(default)]
-    words: Option<String>,
+    words: Option<Value>,
 }
 
 /// `POST /v1/transcribe`. The transcript is spelled by the vocabulary of the
@@ -492,7 +492,7 @@ async fn transcribe(
     let sample_rate = req.sample_rate.unwrap_or(16000);
     let audio = req.audio_data;
     let language = req.language;
-    let words = words::WordsMode::parse(req.options.words.as_deref());
+    let words = words::wanted(req.options.words.as_ref());
     let s2 = Arc::clone(&s);
     // The reply goes out before the engine hands its working memory back, which
     // the caller has no reason to wait for. The lock is held until that is done,
@@ -506,9 +506,7 @@ async fn transcribe(
         };
         // Released whether or not the transcription failed: a failed request's
         // memory is just as dead.
-        let result = engine
-            .transcribe_with(&audio, sample_rate, language.as_deref(), words)
-            .map(|transcript| (transcript, engine.scorer().to_string()));
+        let result = engine.transcribe_with(&audio, sample_rate, language.as_deref(), words);
         let _ = reply.send(result);
         engine.release_memory();
     });
@@ -521,16 +519,15 @@ async fn transcribe(
             .map(|()| Err(anyhow::anyhow!("the transcription ended without a reply"))),
     };
     match result {
-        Ok(Ok((transcript, scorer))) => {
+        Ok(Ok(transcript)) => {
             let (text, edits) = vocabulary.spell_tracked(&transcript.text);
             let mut body = json!({ "status": "success", "transcription": text });
             // Words follow the spelling, the last edit of the text.
             let list = transcript
                 .scored
                 .map(|traced| traced.after_replacements(&text, &edits))
-                .and_then(|traced| traced.words(words == words::WordsMode::Alternatives));
+                .and_then(|traced| traced.words());
             if let Some(list) = list {
-                body["scorer"] = json!(scorer);
                 body["words"] = json!(list);
             }
             (StatusCode::OK, Json(body))
@@ -645,6 +642,52 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(json_body(resp).await["message"], "not_ready");
+    }
+
+    /// The daemon asks for words with `true`, which an `options.words` read
+    /// as a string refused before the handler ran: any value reaches it, and
+    /// none fails the request.
+    #[tokio::test]
+    async fn a_request_asking_for_words_reaches_the_handler() {
+        for words in [
+            json!(true),
+            json!("raw"),
+            json!(false),
+            json!("scores"),
+            json!(7),
+            json!({ "kind": "raw" }),
+        ] {
+            let body = json!({ "audio_data": [0.0f32, 0.1], "options": { "words": words } });
+            let resp = router(test_state())
+                .oneshot(
+                    Request::post("/v1/transcribe")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{words}");
+        }
+    }
+
+    #[test]
+    fn a_request_reads_whether_it_asks_for_words() {
+        for (words, asks) in [
+            (json!(true), true),
+            (json!("raw"), false),
+            (json!(false), false),
+            (json!("alternatives"), false),
+            (json!(7), false),
+        ] {
+            let req: TranscribeReq = serde_json::from_value(
+                json!({ "audio_data": [0.0], "options": { "words": words } }),
+            )
+            .unwrap_or_else(|e| panic!("{words}: {e}"));
+            assert_eq!(words::wanted(req.options.words.as_ref()), asks, "{words}");
+        }
+        let req: TranscribeReq = serde_json::from_value(json!({ "audio_data": [0.0] })).unwrap();
+        assert!(!words::wanted(req.options.words.as_ref()));
     }
 
     #[test]

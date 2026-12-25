@@ -49,7 +49,7 @@ use burn::prelude::*;
 use burn::tensor::DType;
 
 use crate::voxtral::Precision;
-use crate::voxtral::decode::{Scoring, TokenScore, depth_for};
+use crate::voxtral::decode::{Scoring, TokenScore, Worth, depth_for};
 use crate::voxtral::encoder::Projector;
 use crate::voxtral::kquant::{Weights, ZeroBlocks};
 use crate::voxtral::model::{LanguageModel, Taps, Zeros, load_with_blocks};
@@ -298,6 +298,7 @@ impl VoxtralRealtime {
             forced,
             limit,
             Scoring::Off,
+            None,
             taps,
         )
         .map(|(tokens, _)| tokens)
@@ -314,6 +315,7 @@ impl VoxtralRealtime {
         forced: Option<&[u32]>,
         limit: Option<usize>,
         scoring: Scoring,
+        worth: Option<Worth<'_>>,
         taps: &mut Taps,
     ) -> Result<(Vec<u32>, Vec<TokenScore>), String> {
         let positions = audio.tokens;
@@ -363,7 +365,7 @@ impl VoxtralRealtime {
                 .decode_eager(logits, &audio, prompt_len, steps, forced, &mut state, taps)
                 .map(|tokens| (tokens, Vec::new()));
         }
-        self.decode_captured(&logits, audio, prompt_len, steps, scoring, state)
+        self.decode_captured(&logits, audio, prompt_len, steps, scoring, worth, state)
     }
 
     /// The steps after the prompt as plain operations, reading each token
@@ -418,6 +420,7 @@ impl VoxtralRealtime {
     /// read per step would buy is stopping at the end-of-sequence token,
     /// which the model writes, if at all, at the end of the audio. What
     /// follows it is dropped.
+    #[allow(clippy::too_many_arguments)]
     fn decode_captured(
         &self,
         logits: &Tensor<1>,
@@ -425,6 +428,7 @@ impl VoxtralRealtime {
         prompt_len: usize,
         steps: usize,
         scoring: Scoring,
+        worth: Option<Worth<'_>>,
         state: TransformerState,
     ) -> Result<(Vec<u32>, Vec<TokenScore>), String> {
         let mut decoder = Decoder::new(
@@ -438,7 +442,15 @@ impl VoxtralRealtime {
         for step in 0..steps - 1 {
             decoder.step(prompt_len + step);
         }
-        decoder.read_scored(prompt_len - 1, steps)
+        let (tokens, mut scores) = decoder.read_scored(prompt_len - 1, steps)?;
+        if let Some(worth) = worth
+            && !scores.is_empty()
+        {
+            // The last step ran at `prompt_len + steps - 2`.
+            let end = prompt_len + steps - 1;
+            decoder.check_guesses(prompt_len - 1, end, &tokens, &mut scores, worth)?;
+        }
+        Ok((tokens, scores))
     }
 }
 

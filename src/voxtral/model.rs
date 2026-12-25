@@ -15,7 +15,7 @@ use burn_store::{FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, S
 use crate::voxtral::audio::{CHUNK_FRAMES, Features};
 use crate::voxtral::config::{TextConfig, VoxtralConfig};
 use crate::voxtral::decode::{
-    Fed, Scoring, StepDecoder, TokenScore, depth_for, finish_read, score_logits, start_read,
+    Fed, Scoring, StepDecoder, TokenScore, Worth, depth_for, finish_read, score_logits, start_read,
 };
 use crate::voxtral::encoder::{AudioEncoder, Projector};
 use crate::voxtral::kquant::{QLinear, Weights, ZeroBlocks};
@@ -588,13 +588,23 @@ impl Voxtral {
         forced: Option<&[u32]>,
         taps: &mut Taps,
     ) -> Result<Vec<u32>, String> {
-        self.generate_scored(input_ids, audio, max_new_tokens, forced, Scoring::Off, taps)
-            .map(|(tokens, _)| tokens)
+        self.generate_scored(
+            input_ids,
+            audio,
+            max_new_tokens,
+            forced,
+            Scoring::Off,
+            None,
+            taps,
+        )
+        .map(|(tokens, _)| tokens)
     }
 
     /// [`Self::generate`], keeping what `scoring` asks of every token: one
-    /// [`TokenScore`] a token when it asks for any, none otherwise. The
-    /// plain decode the taps run keeps none.
+    /// [`TokenScore`] a token when it asks for any, none otherwise, with the
+    /// guesses `worth` picks checked (see [`StepDecoder::check_guesses`]).
+    /// The plain decode the taps run keeps none.
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_scored(
         &self,
         input_ids: &[u32],
@@ -602,6 +612,7 @@ impl Voxtral {
         max_new_tokens: usize,
         forced: Option<&[u32]>,
         scoring: Scoring,
+        worth: Option<Worth<'_>>,
         taps: &mut Taps,
     ) -> Result<(Vec<u32>, Vec<TokenScore>), String> {
         let embeds = self.splice(input_ids, audio)?;
@@ -636,7 +647,7 @@ impl Voxtral {
             self.decode_eager(logits, prompt_len, steps, forced, &mut state, taps)
                 .map(|tokens| (tokens, Vec::new(), state))
         } else {
-            self.decode_captured(&logits, prompt_len, steps, forced, scoring, state)
+            self.decode_captured(&logits, prompt_len, steps, forced, scoring, worth, state)
         };
         let (tokens, scores, state) = result?;
         if let Ok(mut cache) = self.cache.lock() {
@@ -700,6 +711,7 @@ impl Voxtral {
 
     /// The steps replaying captured graphs, `logits` the prefill's last.
     /// Gives the cache back with the tokens.
+    #[allow(clippy::too_many_arguments)]
     fn decode_captured(
         &self,
         logits: &Tensor<1>,
@@ -707,6 +719,7 @@ impl Voxtral {
         steps: usize,
         forced: Option<&[u32]>,
         scoring: Scoring,
+        worth: Option<Worth<'_>>,
         state: TransformerState,
     ) -> Result<(Vec<u32>, Vec<TokenScore>, TransformerState), String> {
         let first = finish_read(start_read(logits.clone().argmax(0)))?;
@@ -722,10 +735,7 @@ impl Voxtral {
         // The choice at the prompt's last position is the prefill's; every
         // step's goes at the position it fed.
         if scoring != Scoring::Off {
-            decoder.write_scores(
-                prompt_len - 1,
-                score_logits(logits.clone(), scoring == Scoring::Alternatives),
-            );
+            decoder.write_scores(prompt_len - 1, score_logits(logits.clone()));
         }
         let mut tokens = vec![first];
         // The step already running at the next position, fed the choice the
@@ -770,6 +780,14 @@ impl Voxtral {
         let scores = match &result {
             Ok(()) => decoder.read_scores(prompt_len - 1, tokens.len()),
             Err(_) => Ok(Vec::new()),
+        };
+        // The choice at the end of the decode had no step after it.
+        let end = prompt_len - 1 + tokens.len();
+        let scores = match (scores, worth) {
+            (Ok(mut scores), Some(worth)) => decoder
+                .check_guesses(prompt_len - 1, end, &tokens, &mut scores, worth)
+                .map(|()| scores),
+            (scores, _) => scores,
         };
         let state = decoder.into_state();
         let scores = match scores {
@@ -873,19 +891,16 @@ impl Voxtral {
             );
             result = steps(deeper, &mut depth, positions).1;
         }
-        // A step that keeps scores, or alternatives, fuses into other kernels
+        // A step that keeps scores and alternatives fuses into other kernels
         // than a plain one: compiled here too, at the first depth, so the
         // first request that asks for words does not pay for them.
-        for scoring in [Scoring::Scores, Scoring::Alternatives] {
-            if result.is_err() {
-                break;
-            }
+        if result.is_ok() {
             let mut decoder = StepDecoder::new(
                 &self.model.language_model,
                 state,
                 None,
                 false,
-                scoring,
+                Scoring::Alternatives,
                 &self.device,
             );
             let next = decoder.enqueue(crate::voxtral::decode::MIN_DEPTH - 1, Fed::Host(0));

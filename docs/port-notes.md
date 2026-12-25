@@ -132,41 +132,68 @@ blocks made at load.
   3B's file, `Q6_K` in Realtime's, tied to its head), Realtime's
   `ada_rms_norm` (`Q4_K` and `Q5_0`), the norms, and the whole `mmproj`.
   Convolution biases come as `[n, 1]` and are flattened.
-- **Scorer id:** `gguf-q4km.token_min`. The blocks are the file's quantizer's,
-  with an importance matrix for Mini 3B, so the scores need their own
-  calibration curve.
+- **Word confidence:** the model's own number. The blocks are the file's
+  quantizer's, with an importance matrix for Mini 3B, so they give their own
+  numbers, which Super Voice measures as it does every model's.
 - **CPU check:** the `flex` feature builds Burn's CPU backend, every weight
   dense, to check a file's weights where no GPU is free. It is not shipped.
 
 ## Word confidence
 
-`options.words` (`"scores"` or `"alternatives"`) on `POST /v1/transcribe`,
-or `words` on a realtime session's `start` frame, adds `scorer` and `words` to
-the response or the `done` frame, as the confidence contract draft lays out.
+`options.words: true` on `POST /v1/transcribe`, or `words: true` on a
+realtime session's `start` frame, adds `words` to the response or the `done`
+frame, as the contract lays it out: each word's `text`, `confidence` and,
+when there are any, up to three `alternatives`. The manifest declares
+`reports_word_confidence = true` on every model.
 
-- **Score:** a word's score is the probability of its least likely token
-  (`token_min`), punctuation-only tokens left out.
+- **Confidence:** the probability of the word's least likely token,
+  punctuation-only tokens left out, sent as the shortest decimal its f32
+  prints as.
+- **Voxtral Realtime's streaming tokens kept, tried and dropped:**
+  `[STREAMING_PAD]` (wait a frame) and `[STREAMING_WORD]` (a word comes
+  next) say when the model writes, not what, so leaving them out of each
+  probability, as `p / (1 − p_pad − p_word)` from the step's top 4, was
+  tried. Measured on CPU over 37 LibriSpeech test-clean clips, clean and
+  under white noise from 10 to −7 dB SNR (614 words, 122 wrong), the same
+  decode scored both ways: AUROC 0.9167 with them against 0.9183 without
+  them, the bootstrap's 95% interval of the gain [−0.008, +0.011]. Mean
+  confidence for right / wrong words is 0.9707 / 0.6927 with them against
+  0.9749 / 0.7210 without. Below 0.8 fall 72 of the wrong words and 26 of
+  the right with them, 65 and 22 without; below 0.5, 38 and 5 against 33
+  and 5. Transcripts and alternatives were the same either way. The gain is
+  within noise, and in heavy noise the timing doubt partly tracks real
+  errors, inserted words among them, so the plain probability stays.
 - **Computed on the device:** each step computes its choice's probability
-  from the logits it already has, as `1 / Σ exp(logit − max)`, in f32. With
-  alternatives, it also takes `topk(4)` and their probabilities. The step
-  writes these into small buffers by position, read once at the end. The
-  vocabulary's logits are never read back.
+  from the logits it already has, as `1 / Σ exp(logit − max)`, in f32, and
+  takes `topk(4)` and their probabilities. The step writes these into small
+  buffers by position, read once at the end. The vocabulary's logits are
+  never read back.
 - **Off by default:** a request that asks for no words captures the plain
   step and pays nothing.
-- **Scorer id:** `q4km.token_min` for the default 4-bit build and
-  `f16.token_min` for the dense one. A 4-bit softmax is not the dense one,
-  so each needs its own calibration curve.
+- **The model's own number on every build:** the backend converts nothing.
+  Super Voice measures each model once, when it first loads it, against
+  reference speech of its own, and puts its numbers on one scale shared by
+  every model. A 4-bit softmax is not the dense one, and a GGUF's blocks are
+  its quantizer's, so the CPU check's numbers differ from a GPU build's.
 - **Tracing words through the text's edits:** each character of the decoded
   text is traced to the tokens that wrote it, through the clean-up (which
   only deletes) and the vocabulary's respelling (`Vocabulary::spell_tracked`
   reports its replacements). A respelled run takes the minimum of the words
-  it merged.
-- **Alternatives:** the likeliest other tokens where the word's first word
-  token was chosen. They are often word pieces, not whole words, since no
-  extra decoding finishes them (`DESIGN.md` 5.9, option 1).
+  it merged, and has no alternatives.
+- **Alternatives, whole words only:** the likeliest other tokens where the
+  word's first word token was chosen, kept only when the decoder shows the
+  guess is a whole word. After the decode, each guess worth showing (at least
+  0.02 likely, beginning a word as the chosen token does, with a letter or a
+  digit) is fed in place of its choice, at the position after the one that
+  chose it, for one more step. The guess is whole when the model's next
+  choice starts a new word, ends the text, is a special token, or only closes
+  the word with punctuation. The checks run from the last position back, so
+  each sees the decode's own context. Voxtral Realtime runs them on the
+  audio of their own positions, as its steps do.
 - **Cost of alternatives:** Burn's `topk` sorts the whole 131,072-entry
   vocabulary every step. The overhead measured on wukong is in `results.md`.
-  A cubek top-k routine would make it cheap.
+  A cubek top-k routine would make it cheap. The checks add one step for each
+  guess worth showing, which a sure word seldom has.
 
 ## Kernel cache and load progress
 

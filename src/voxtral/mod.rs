@@ -118,23 +118,6 @@ impl Precision {
         format!("decoder={},head={}", self.decoder, self.head)
     }
 
-    /// The weights part of the confidence `scorer` id the contract asks for
-    /// (`<weights>.<recipe>`, `[a-z0-9_.-]`): `q4km` for the default, the
-    /// compute dtype when every weight is dense. A 4-bit decoder's softmax is
-    /// not the dense one's, so scores from each need their own calibration.
-    pub fn scorer_weights(self, dtype: burn::tensor::DType) -> String {
-        if self == Self::DENSE {
-            return format!("{dtype:?}").to_lowercase();
-        }
-        let name = |mix: Mix| mix.to_string().replace('+', "p");
-        let mut weights = name(self.decoder);
-        if self.head != Mix::Q6K {
-            weights.push_str("-head");
-            weights.push_str(&name(self.head));
-        }
-        weights
-    }
-
     /// The kind the checkpoint's tensor `name` is kept as, of a decoder of
     /// `layers` layers, `None` for dense.
     pub fn kind(self, name: &str, layers: usize) -> Option<BlockKind> {
@@ -367,25 +350,6 @@ mod tests {
         assert_eq!(
             Precision::DENSE.kind("language_model.lm_head.weight", 30),
             None
-        );
-    }
-
-    #[test]
-    fn the_scorer_names_the_weights() {
-        use burn::tensor::DType;
-        assert_eq!(Precision::DEFAULT.scorer_weights(DType::F16), "q4km");
-        assert_eq!(Precision::DENSE.scorer_weights(DType::F16), "f16");
-        assert_eq!(
-            Precision::parse("q4km+")
-                .unwrap()
-                .scorer_weights(DType::F16),
-            "q4kmp"
-        );
-        assert_eq!(
-            Precision::parse("decoder=q4km,head=dense")
-                .unwrap()
-                .scorer_weights(DType::F16),
-            "q4km-headdense"
         );
     }
 
