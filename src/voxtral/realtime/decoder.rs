@@ -10,7 +10,7 @@
 
 use burn::prelude::*;
 
-use crate::voxtral::decode::{Fed, Scoring, StepDecoder, TokenScore, score_logits};
+use crate::voxtral::decode::{Fed, Scoring, StepDecoder, TokenScore, Worth, score_logits};
 use crate::voxtral::model::{LanguageModel, Taps};
 use crate::voxtral::transformer::TransformerState;
 
@@ -77,7 +77,7 @@ impl Decoder {
         let first = logits.clone().argmax(0);
         self.steps.write_token(at, first.clone());
         if self.scoring != Scoring::Off {
-            let row = score_logits(logits.clone(), self.scoring == Scoring::Alternatives);
+            let row = score_logits(logits.clone());
             self.steps.write_scores(at, row);
         }
         self.last = Some(first);
@@ -117,6 +117,21 @@ impl Decoder {
         let tokens = self.read(from, len)?;
         let scores = self.steps.read_scores(from, tokens.len())?;
         Ok((tokens, scores))
+    }
+
+    /// Checks the guesses at `tokens`, read from position `from` with their
+    /// `scores`, that `worth` picks, fed at positions before `end`; see
+    /// [`StepDecoder::check_guesses`]. The decoder writes nothing after.
+    pub(super) fn check_guesses(
+        &mut self,
+        from: usize,
+        end: usize,
+        tokens: &[u32],
+        scores: &mut [TokenScore],
+        worth: Worth<'_>,
+    ) -> Result<(), String> {
+        self.last = None;
+        self.steps.check_guesses(from, end, tokens, scores, worth)
     }
 
     /// Makes room for `capacity` positions, keeping everything written so

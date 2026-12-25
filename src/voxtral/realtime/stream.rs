@@ -24,7 +24,7 @@
 use burn::prelude::*;
 
 use crate::voxtral::audio::N_MELS;
-use crate::voxtral::decode::{Scoring, TokenScore};
+use crate::voxtral::decode::{Scoring, TokenScore, Worth};
 use crate::voxtral::realtime::audio::MelStream;
 use crate::voxtral::realtime::config::Streaming;
 use crate::voxtral::realtime::decoder::Decoder;
@@ -123,6 +123,24 @@ impl Stream<'_> {
         }
         let first = self.prompt.len() - 1;
         self.decoder.read_scored(first, self.next - first)
+    }
+
+    /// Checks the guesses at `tokens`, as [`Self::scored_tokens`] gave them
+    /// with their `scores`, that `worth` picks, each at a position a step
+    /// ran at; see [`crate::voxtral::decode::StepDecoder::check_guesses`].
+    /// The stream writes no token after.
+    pub fn check_guesses(
+        &mut self,
+        tokens: &[u32],
+        scores: &mut [TokenScore],
+        worth: Worth<'_>,
+    ) -> Result<(), String> {
+        if !self.prefilled {
+            return Ok(());
+        }
+        let first = self.prompt.len() - 1;
+        self.decoder
+            .check_guesses(first, self.next, tokens, scores, worth)
     }
 
     /// The tokens written so far, up to the end-of-sequence token.

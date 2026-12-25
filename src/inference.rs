@@ -25,7 +25,7 @@ use crate::voxtral::model::{
 };
 use crate::voxtral::realtime::config::{RealtimeConfig, Streaming};
 use crate::voxtral::realtime::{self, VoxtralRealtime};
-use crate::words::{self, WordsMode};
+use crate::words;
 
 /// Longest transcript, in tokens. It also sizes the key/value caches, see
 /// [`Voxtral::generate`].
@@ -433,9 +433,6 @@ pub struct VoxtralEngine {
     tokenizer: Tekkenizer,
     mel_filters: Vec<f32>,
     device_name: &'static str,
-    /// The confidence `scorer` id the words this engine scores carry; see
-    /// [`crate::words`].
-    scorer: String,
     /// What a clip of one chunk took the pools at its first run, tuning
     /// included, which [`clip_bytes`] sizes longer clips from: measured by the
     /// warm-up of the load that built the kernels and kept with its marker
@@ -547,7 +544,6 @@ impl VoxtralEngine {
                 tokenizer,
                 mel_filters: audio::mel_filters(),
                 device_name,
-                scorer: format!("{}.token_min", precision.scorer_weights(dtype)),
                 chunk_bytes: None,
             };
             let done = Arc::new(AtomicU64::new(0));
@@ -644,17 +640,6 @@ impl VoxtralEngine {
             tokenizer,
             mel_filters: audio::mel_filters(),
             device_name,
-            // A GGUF's blocks are its quantizer's, often with an importance
-            // matrix, so its scores need a calibration of their own.
-            scorer: format!(
-                "{}{}.token_min",
-                if crate::voxtral::gguf::is_gguf(&files.weights) {
-                    "gguf-"
-                } else {
-                    ""
-                },
-                precision.scorer_weights(dtype)
-            ),
             chunk_bytes: None,
         };
         let step = match phase {
@@ -937,14 +922,9 @@ impl VoxtralEngine {
         Ok(())
     }
 
-    /// The confidence `scorer` id of the words this engine scores.
-    pub fn scorer(&self) -> &str {
-        &self.scorer
-    }
-
     /// Transcribe 16 kHz mono f32 audio (the daemon resamples upstream),
-    /// scoring its tokens as `words` asks: only Voxtral Mini and Small score
-    /// them, and nothing is computed for a request that asks for no words.
+    /// scoring its tokens and checking their guesses when `words` asks for
+    /// words: nothing is computed for a request that does not.
     ///
     /// Voxtral transcribes audio longer than the device has room for in
     /// pieces of whole 30-second chunks, each its own prompt, the longest the
@@ -956,7 +936,7 @@ impl VoxtralEngine {
         audio_data: &[f32],
         sample_rate: u32,
         language: Option<&str>,
-        words: WordsMode,
+        words: bool,
     ) -> Result<Transcript> {
         if sample_rate != SAMPLE_RATE {
             warn!("Voxtral expects {SAMPLE_RATE}Hz; got {sample_rate}Hz (daemon should resample)");
@@ -1059,13 +1039,12 @@ impl VoxtralEngine {
                 .decode(ids, tekken::SpecialTokenPolicy::Ignore)
         };
         let pieces = words::token_texts(tokens, decode).ok()?;
-        let piece_of = |id: u32| {
-            self.tokenizer
-                .id_to_byte_piece(id, tekken::SpecialTokenPolicy::Ignore)
-                .ok()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        let piece_of = |id: u32| self.piece(id);
+        let ends = |next: u32| {
+            self.piece(next)
+                .is_none_or(|piece| words::ends_word(&piece))
         };
-        let per_token = words::scored_tokens(&pieces, scores, tokens, piece_of);
+        let per_token = words::scored_tokens(&pieces, scores, tokens, piece_of, ends);
         let traced = words::Scored::from_pieces(&pieces, per_token).after_deletions(cleaned);
         if traced.is_none() {
             warn!("the transcript's words could not be traced to its tokens; sending none");
@@ -1073,15 +1052,38 @@ impl VoxtralEngine {
         traced
     }
 
+    /// The text of token `id`'s piece, empty for a special token: `None`
+    /// when the tokenizer knows no such token.
+    fn piece(&self, id: u32) -> Option<String> {
+        self.tokenizer
+            .id_to_byte_piece(id, tekken::SpecialTokenPolicy::Ignore)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Whether the guess `guess`, of probability `prob`, at the choice
+    /// `tokens[i]`, is worth the decoder's check that it is a whole word
+    /// (see [`words::worth_checking`]).
+    fn worth(&self, tokens: &[u32], i: usize, guess: u32, prob: f32) -> bool {
+        if prob < words::ALTERNATIVE_FLOOR {
+            return false;
+        }
+        let (Some(chosen), Some(guess)) = (self.piece(tokens[i]), self.piece(guess)) else {
+            return false;
+        };
+        let previous = i.checked_sub(1).and_then(|p| self.piece(tokens[p]));
+        words::worth_checking(previous.as_deref(), &chosen, &guess)
+    }
+
     /// A transcription of audio as it comes, for a realtime session; see
     /// [`realtime::stream`]. Only Voxtral Realtime streams.
     pub fn stream(&self) -> Result<RealtimeStream<'_>> {
-        self.stream_with(WordsMode::None)
+        self.stream_with(false)
     }
 
-    /// [`Self::stream`], scoring its tokens as `words` asks, for the
-    /// transcript [`RealtimeStream::finish_with`] gives.
-    pub fn stream_with(&self, words: WordsMode) -> Result<RealtimeStream<'_>> {
+    /// [`Self::stream`], scoring its tokens when `words` asks for words, for
+    /// the transcript [`RealtimeStream::finish_with`] gives.
+    pub fn stream_with(&self, words: bool) -> Result<RealtimeStream<'_>> {
         let Model::Realtime {
             model,
             streaming,
@@ -1117,6 +1119,8 @@ impl VoxtralEngine {
         lang_code: &str,
         scoring: Scoring,
     ) -> Result<(Vec<u32>, Vec<TokenScore>)> {
+        let worth =
+            |tokens: &[u32], i: usize, guess: u32, prob: f32| self.worth(tokens, i, guess, prob);
         match &self.model {
             Model::Voxtral(model) => {
                 let padded = audio::pad_to_chunk(audio_data, CHUNK_SAMPLES);
@@ -1135,6 +1139,7 @@ impl VoxtralEngine {
                     MAX_NEW_TOKENS,
                     None,
                     scoring,
+                    (scoring != Scoring::Off).then_some(&worth),
                     &mut Taps::off(),
                 )
             }
@@ -1155,6 +1160,7 @@ impl VoxtralEngine {
                     None,
                     None,
                     scoring,
+                    (scoring != Scoring::Off).then_some(&worth),
                     &mut Taps::off(),
                 )
             }
@@ -1163,12 +1169,13 @@ impl VoxtralEngine {
     }
 }
 
-/// What the decoder keeps of each token for a request's `words`.
-fn scoring_for(words: WordsMode) -> Scoring {
-    match words {
-        WordsMode::None => Scoring::Off,
-        WordsMode::Scores => Scoring::Scores,
-        WordsMode::Alternatives => Scoring::Alternatives,
+/// What the decoder keeps of each token for a request that asks for words
+/// or not.
+fn scoring_for(words: bool) -> Scoring {
+    if words {
+        Scoring::Alternatives
+    } else {
+        Scoring::Off
     }
 }
 
@@ -1206,10 +1213,19 @@ impl RealtimeStream<'_> {
         self.stream
             .end(&self.engine.mel_filters)
             .map_err(|e| anyhow::anyhow!("Failed to transcribe the stream: {e}"))?;
-        let (tokens, scores) = self
+        let (tokens, mut scores) = self
             .stream
             .scored_tokens()
             .map_err(|e| anyhow::anyhow!("Failed to transcribe the stream: {e}"))?;
+        if !scores.is_empty() {
+            let engine = self.engine;
+            let worth = |tokens: &[u32], i: usize, guess: u32, prob: f32| {
+                engine.worth(tokens, i, guess, prob)
+            };
+            self.stream
+                .check_guesses(&tokens, &mut scores, &worth)
+                .map_err(|e| anyhow::anyhow!("Failed to check the stream's words: {e}"))?;
+        }
         info!(
             "streamed {:.1}s of audio into {} tokens over {:.1?}",
             seconds(self.samples),
@@ -1538,7 +1554,7 @@ mod tests {
             transcript("two", true),
         ]);
         assert_eq!(joined.text, "one two");
-        let words = joined.scored.unwrap().words(false).unwrap();
+        let words = joined.scored.unwrap().words().unwrap();
         assert_eq!(words.len(), 2);
         // A piece without its words leaves the whole without them.
         let joined = Transcript::joined(vec![transcript("one", true), transcript("two", false)]);
@@ -1547,6 +1563,89 @@ mod tests {
         // One piece is the transcript as it was.
         let one = Transcript::joined(vec![transcript("one", false)]);
         assert_eq!(one.text, "one");
+    }
+
+    /// With a model at hand, words asked for leave the JFK clip's transcript
+    /// as it was, line up with it, and carry at most three alternatives, each
+    /// one word; a realtime model's stream gives them too. Self-skips unless
+    /// `SUPER_VOICE_TEST_WORDS_MODEL` names a model under
+    /// `SUPER_VOICE_BACKEND_DIR`'s `models`.
+    #[test]
+    fn scores_the_words_of_a_clip() {
+        let (Ok(model), Ok(dir)) = (
+            std::env::var("SUPER_VOICE_TEST_WORDS_MODEL"),
+            std::env::var("SUPER_VOICE_BACKEND_DIR"),
+        ) else {
+            return;
+        };
+        let mut reader = hound::WavReader::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jfk.wav"),
+        )
+        .expect("the clip");
+        let samples: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| f32::from(s.expect("a sample")) / 32768.0)
+            .collect();
+        let mut engine =
+            VoxtralEngine::load(&Path::new(&dir).join("models").join(&model), None, &|_| {})
+                .expect("loading the model");
+        let check = |text: &str, scored: Option<words::Scored>| {
+            let words = scored
+                .and_then(|scored| scored.words())
+                .expect("words for an English transcript");
+            eprintln!("{}", serde_json::to_string(&words).unwrap());
+            assert!(
+                words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .eq(text.split_whitespace())
+            );
+            for word in &words {
+                assert!((0.0..=1.0).contains(&word.confidence), "{word:?}");
+                assert!(word.alternatives.len() <= 3, "{word:?}");
+                for alternative in &word.alternatives {
+                    assert!(!alternative.is_empty(), "{word:?}");
+                    assert!(!alternative.contains(char::is_whitespace), "{word:?}");
+                }
+            }
+        };
+        let plain = engine
+            .transcribe_with(&samples, SAMPLE_RATE, Some("en"), false)
+            .unwrap();
+        assert!(plain.scored.is_none());
+        let scored = engine
+            .transcribe_with(&samples, SAMPLE_RATE, Some("en"), true)
+            .unwrap();
+        assert_eq!(scored.text, plain.text);
+        check(&scored.text, scored.scored);
+        // The clip under loud noise too, for words the model is unsure of.
+        let mut seed = 1u32;
+        let noisy: Vec<f32> = samples
+            .iter()
+            .map(|s| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                #[allow(clippy::cast_precision_loss)]
+                let noise = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                s + noise * 0.6
+            })
+            .collect();
+        let plain_noisy = engine
+            .transcribe_with(&noisy, SAMPLE_RATE, Some("en"), false)
+            .unwrap();
+        let scored_noisy = engine
+            .transcribe_with(&noisy, SAMPLE_RATE, Some("en"), true)
+            .unwrap();
+        assert_eq!(scored_noisy.text, plain_noisy.text);
+        check(&scored_noisy.text, scored_noisy.scored);
+        if matches!(engine.model, Model::Realtime { .. }) {
+            let mut stream = engine.stream_with(true).unwrap();
+            for piece in samples.chunks(1280) {
+                stream.push(piece).unwrap();
+            }
+            let streamed = stream.finish_with().unwrap();
+            assert_eq!(streamed.text, plain.text);
+            check(&streamed.text, streamed.scored);
+        }
     }
 
     #[test]
@@ -1732,8 +1831,9 @@ mod bench {
         eprintln!("loaded in {loaded:.1}s ({precision})");
         // A pause the VRAM sampler sees the loaded model's idle use in.
         std::thread::sleep(std::time::Duration::from_secs(3));
-        // `scores` or `alternatives` asks for per-word confidence, to time it.
-        let words_mode = WordsMode::parse(std::env::var("VOXTRAL_BENCH_WORDS").ok().as_deref());
+        // Set and not `0`, asks for words, to time them.
+        let words_mode =
+            std::env::var("VOXTRAL_BENCH_WORDS").is_ok_and(|v| !v.is_empty() && v != "0");
         let list = std::fs::read_to_string(list).expect("the list");
         for line in list.lines().take(limit) {
             let clip: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
@@ -1749,9 +1849,7 @@ mod bench {
                 .transcribe_with(&samples, SAMPLE_RATE, Some("en"), words_mode)
                 .expect("transcribing");
             let text = transcript.text;
-            let words = transcript
-                .scored
-                .and_then(|traced| traced.words(words_mode == WordsMode::Alternatives));
+            let words = transcript.scored.and_then(|traced| traced.words());
             let latency = begun.elapsed().as_secs_f64();
             let (ttft, decode_ms, tokens) = match &engine.model {
                 Model::Voxtral(model) => model.last_times().map_or((None, None, None), |t| {
@@ -1770,7 +1868,7 @@ mod bench {
                 serde_json::json!({
                     "id": id, "hyp": text, "seconds": seconds(samples.len()), "latency": latency,
                     "ttft": ttft, "decode_ms_per_token": decode_ms, "tokens": tokens,
-                    "unix": unix_now(), "scorer": engine.scorer(), "words": words,
+                    "unix": unix_now(), "words": words,
                 })
             )
             .unwrap();

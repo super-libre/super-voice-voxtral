@@ -28,7 +28,6 @@ use serde_json::{Value, json};
 
 use crate::inference::Transcript;
 use crate::vocabulary::Vocabulary;
-use crate::words::WordsMode;
 use crate::{AppState, LoadState};
 
 /// The only rate a session's audio comes at.
@@ -44,8 +43,8 @@ enum Input {
 enum Output {
     Preview(String),
     /// The final transcript, traced to its tokens' scores when the session
-    /// asked for words, and the engine's `scorer` id.
-    Done(Transcript, String),
+    /// asked for words.
+    Done(Transcript),
     Error(String),
 }
 
@@ -155,16 +154,15 @@ async fn serve(
                         }
                     }
                 }
-                Some(Output::Done(transcript, scorer)) => {
+                Some(Output::Done(transcript)) => {
                     let (text, edits) = vocabulary.spell_tracked(&transcript.text);
                     let mut frame = json!({ "type": "done", "transcription": text });
                     // Words follow the spelling, the last edit of the text.
                     let scored_words = transcript
                         .scored
                         .map(|traced| traced.after_replacements(&text, &edits))
-                        .and_then(|traced| traced.words(words == WordsMode::Alternatives));
+                        .and_then(|traced| traced.words());
                     if let Some(scored_words) = scored_words {
-                        frame["scorer"] = json!(scorer);
                         frame["words"] = json!(scored_words);
                     }
                     let _ = socket.send(Message::Text(frame.to_string().into())).await;
@@ -193,10 +191,11 @@ async fn serve(
     }
 }
 
-/// Waits for the session's first frame, `start`, and returns the words it
-/// asks for. An error is the reason to refuse the session with, or none when
-/// the socket closed first.
-async fn started(socket: &mut WebSocket) -> Result<WordsMode, Option<String>> {
+/// Waits for the session's first frame, `start`, and returns whether it asks
+/// for words, with `words: true` (see [`crate::words::wanted`]).
+/// An error is the reason to refuse the session with, or none when the
+/// socket closed first.
+async fn started(socket: &mut WebSocket) -> Result<bool, Option<String>> {
     loop {
         match socket.recv().await {
             Some(Ok(Message::Text(text))) => {
@@ -204,7 +203,7 @@ async fn started(socket: &mut WebSocket) -> Result<WordsMode, Option<String>> {
                 if frame.get("type").and_then(Value::as_str) != Some("start") {
                     return Err(Some("the first frame must be `start`".to_string()));
                 }
-                let words = WordsMode::parse(frame.get("words").and_then(Value::as_str));
+                let words = crate::words::wanted(frame.get("words"));
                 return match frame.get("sample_rate").and_then(Value::as_u64) {
                     Some(rate) if rate != SAMPLE_RATE => Err(Some(format!(
                         "the audio must be at {SAMPLE_RATE} Hz, not {rate}"
@@ -242,7 +241,7 @@ fn transcribe(
     s: &AppState,
     inputs: &mpsc::Receiver<Input>,
     outputs: &tokio::sync::mpsc::UnboundedSender<Output>,
-    words: WordsMode,
+    words: bool,
 ) {
     let guard = s.engine.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(engine) = guard.as_ref() else {
@@ -279,8 +278,7 @@ fn transcribe(
                 }
             }
             if stop {
-                let scorer = engine.scorer().to_string();
-                let _ = outputs.send(Output::Done(stream.finish_with()?, scorer));
+                let _ = outputs.send(Output::Done(stream.finish_with()?));
                 return Ok(());
             }
         }

@@ -80,16 +80,16 @@ struct StepState {
 type StepOutput = (Tensor<1, Int>, Tensor<4>, Option<ScoreRow>);
 
 /// What a step's logits say of its choice: the choice's probability, (1),
-/// and, when alternatives are asked for, the [`ALTERNATIVES`] likeliest
-/// tokens, choice included, and their probabilities, (K) each.
+/// and the [`ALTERNATIVES`] likeliest tokens, choice included, and their
+/// probabilities, (K) each.
 #[derive(Clone)]
 pub struct ScoreRow {
     prob: Tensor<1>,
-    top: Option<(Tensor<1>, Tensor<1, Int>)>,
+    top: (Tensor<1>, Tensor<1, Int>),
 }
 
-/// How many of the likeliest tokens a step keeps when alternatives are asked
-/// for: the choice and up to three others.
+/// How many of the likeliest tokens a step keeps when words are asked for:
+/// the choice and up to three others, a word's alternatives.
 pub const ALTERNATIVES: usize = 4;
 
 /// What a decoder keeps of every choice besides the token.
@@ -97,28 +97,23 @@ pub const ALTERNATIVES: usize = 4;
 pub enum Scoring {
     /// Nothing: a request that asks for no words pays for none.
     Off,
-    /// The choice's probability.
-    Scores,
-    /// Its probability and the likeliest tokens at its position.
+    /// The choice's probability and the likeliest tokens at its position.
     Alternatives,
 }
 
 /// What the logits of a step say of their choice, the argmax: its softmax
 /// probability, `exp(max - logsumexp)`, which is one over the sum of
-/// `exp(logit - max)`; and with `top`, the [`ALTERNATIVES`] likeliest
-/// tokens and theirs. Computed in f32 on the device, so only these few
-/// numbers are ever read.
-pub fn score_logits(logits: Tensor<1>, top: bool) -> ScoreRow {
+/// `exp(logit - max)`; and the [`ALTERNATIVES`] likeliest tokens and theirs.
+/// Computed in f32 on the device, so only these few numbers are ever read.
+pub fn score_logits(logits: Tensor<1>) -> ScoreRow {
     let logits = logits.cast(DType::F32);
     // `(1)`, which broadcasts over the vocabulary.
     let max = logits.clone().max();
     let shifted = logits - max;
     let sum = shifted.clone().exp().sum();
     let prob = sum.recip();
-    let top = top.then(|| {
-        let (values, ids) = shifted.topk_with_indices(ALTERNATIVES, 0);
-        (values.exp() * prob.clone(), ids)
-    });
+    let (values, ids) = shifted.topk_with_indices(ALTERNATIVES, 0);
+    let top = (values.exp() * prob.clone(), ids);
     ScoreRow { prob, top }
 }
 
@@ -130,7 +125,15 @@ pub struct TokenScore {
     /// The likeliest tokens at its position and their probabilities,
     /// likeliest first, the choice among them; empty unless asked for.
     pub top: Vec<(u32, f32)>,
+    /// The guesses of `top` the decoder checked (see
+    /// [`StepDecoder::check_guesses`]), each with the model's choice after
+    /// it, fed in place of this one.
+    pub checked: Vec<(u32, u32)>,
 }
+
+/// Whether the guess `guess`, of probability `prob`, at the choice
+/// `tokens[i]` is worth a check that it is a whole word: one decoder step.
+pub type Worth<'a> = &'a dyn Fn(&[u32], usize, u32, f32) -> bool;
 
 /// A captured step.
 type Step = Graph<StepOutput, Box<dyn FnMut() -> StepOutput>>;
@@ -179,7 +182,7 @@ impl StepDecoder {
                 tokens: keep_tokens.then(|| Tensor::zeros([capacity], device)),
                 probs: (scoring != Scoring::Off)
                     .then(|| Tensor::zeros([capacity], (device, DType::F32))),
-                top: (scoring == Scoring::Alternatives).then(|| {
+                top: (scoring != Scoring::Off).then(|| {
                     (
                         Tensor::zeros([capacity, ALTERNATIVES], (device, DType::F32)),
                         Tensor::zeros([capacity, ALTERNATIVES], device),
@@ -414,8 +417,55 @@ impl StepDecoder {
                         })
                         .collect()
                 }),
+                checked: Vec::new(),
             })
             .collect())
+    }
+
+    /// Checks the guesses at `tokens`' choices that `worth` picks: each is
+    /// fed in place of its choice, at the position after the one that chose
+    /// it, and the model's next choice is kept in [`TokenScore::checked`],
+    /// which shows whether the guess is a whole word (see
+    /// [`crate::words::ends_word`]). `scores[i]` is the choice `tokens[i]`
+    /// made at position `from + i`; a guess whose position is `end` or past
+    /// it, where no step ran, is not checked.
+    ///
+    /// Runs once the decoder's tokens and scores are read: a check writes
+    /// its guess's keys and values, choice and scores at its own position.
+    /// A later step only reads those, so the checks go from the last
+    /// position back, each reading the decode's own context before it.
+    /// Nothing decodes on this cache after them but a new prompt.
+    pub fn check_guesses(
+        &mut self,
+        from: usize,
+        end: usize,
+        tokens: &[u32],
+        scores: &mut [TokenScore],
+        worth: Worth<'_>,
+    ) -> Result<(), String> {
+        let mut reads = Vec::new();
+        for (i, score) in scores.iter().enumerate().rev() {
+            let at = from + i + 1;
+            if at >= end || i >= tokens.len() {
+                continue;
+            }
+            for &(guess, prob) in &score.top {
+                if guess == tokens[i] || !worth(tokens, i, guess, prob) {
+                    continue;
+                }
+                let next = self.enqueue(at, Fed::Host(guess));
+                // Read before the next check is queued: it writes the same
+                // output buffer, and the copy runs in stream order.
+                reads.push((i, guess, start_read(next)));
+            }
+        }
+        let checked = reads.len();
+        for (i, guess, read) in reads {
+            let next = finish_read(read)?;
+            scores[i].checked.push((guess, next));
+        }
+        log::debug!("checked {checked} guesses for whole words");
+        Ok(())
     }
 }
 
@@ -436,7 +486,8 @@ fn store_scores(state: &mut StepState, at: &Tensor<1, Int>, row: ScoreRow) {
             probs.select_assign(0, at.clone(), row.prob, IndexingUpdateOp::Assign)
         });
     }
-    if let (Some((probs, ids)), Some((top_probs, top_ids))) = (&mut state.top, row.top) {
+    if let Some((probs, ids)) = &mut state.top {
+        let (top_probs, top_ids) = row.top;
         probs.inplace(|probs| {
             probs.select_assign(
                 0,
@@ -493,8 +544,7 @@ fn capture_step(
             .transformer
             .forward_at(xs, &pos, &state.transformer, depth);
         let logits = lm.logits(hidden);
-        let row = (scoring != Scoring::Off)
-            .then(|| score_logits(logits.clone(), scoring == Scoring::Alternatives));
+        let row = (scoring != Scoring::Off).then(|| score_logits(logits.clone()));
         (logits.argmax(0), kv, row)
     });
     // Compiled and autotuned outside the capture: tuning allocates the buffers
